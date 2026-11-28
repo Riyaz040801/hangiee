@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/charm-physics",
+    "crates/charm-render",
+    "crates/charm-platform",
+    "crates/charm-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+env_logger = "0.11"
+glam = "0.34"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+pollster = "1.0"
+raw-window-handle = "0.6"
+tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
+wgpu = "30.0"
+winit = "0.30.13"
