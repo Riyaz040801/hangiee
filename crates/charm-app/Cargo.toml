@@ -1,0 +1,18 @@
+[package]
+name = "charm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+env_logger.workspace = true
+glam.workspace = true
+image.workspace = true
+log.workspace = true
+pollster.workspace = true
+tray-icon.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+charm-physics = { path = "../charm-physics" }
+charm-render = { path = "../charm-render" }
+charm-platform = { path = "../charm-platform" }
