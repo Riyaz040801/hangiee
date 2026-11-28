@@ -1,16 +1,22 @@
-//! Shared wgpu renderer and alpha hit-test mask for Hangiee charms and chains.
+//! Shared `wgpu` renderer, chain/clasp styles, appearance model, and alpha hit-test mask
+//! used identically by both the desktop overlay and the Studio live preview.
 
 use bytemuck::{Pod, Zeroable};
 use charm_physics::{CharmPhysics, rotate_vec2};
 use glam::Vec2;
 use image::RgbaImage;
+use image::imageops::FilterType;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-/// Errors that can occur while initializing or rendering with `CharmRenderer`.
+/// Base logical size (along the charm's major axis) at `scale = 1.0`.
+pub const BASE_CHARM_LOGICAL_SIZE: f32 = 96.0;
+
+/// Errors that can occur while initializing or rendering with `CharmRenderer` or `StudioWindow`.
 #[derive(Debug)]
 pub enum RenderError {
+    CreateWindow(winit::error::OsError),
     CreateSurface(wgpu::CreateSurfaceError),
     RequestAdapter(wgpu::RequestAdapterError),
     RequestDevice(wgpu::RequestDeviceError),
@@ -20,6 +26,7 @@ pub enum RenderError {
 impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CreateWindow(e) => write!(f, "failed to create window: {e}"),
             Self::CreateSurface(e) => write!(f, "failed to create wgpu surface: {e}"),
             Self::RequestAdapter(e) => write!(f, "failed to find compatible GPU adapter: {e}"),
             Self::RequestDevice(e) => write!(f, "failed to create wgpu device: {e}"),
@@ -32,11 +39,192 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+/// Built-in procedural chain styles plus custom repeating link PNG support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainStyle {
+    MetalCurbLinks,
+    BallBead,
+    PearlKandiBeads,
+    BraidedCord,
+    Ribbon,
+    NeonWire,
+    CustomSegment,
+}
+
+impl ChainStyle {
+    /// All selectable chain styles in UI display order.
+    pub const ALL: [Self; 7] = [
+        Self::MetalCurbLinks,
+        Self::BallBead,
+        Self::PearlKandiBeads,
+        Self::BraidedCord,
+        Self::Ribbon,
+        Self::NeonWire,
+        Self::CustomSegment,
+    ];
+
+    /// Human-readable label for Studio UI and pack inspection.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MetalCurbLinks => "Metal Curb Links",
+            Self::BallBead => "Ball-Bead",
+            Self::PearlKandiBeads => "Pearl / Kandi Beads",
+            Self::BraidedCord => "Braided Cord",
+            Self::Ribbon => "Ribbon",
+            Self::NeonWire => "Neon Wire",
+            Self::CustomSegment => "Custom Link PNG",
+        }
+    }
+
+    fn shader_mode(self) -> f32 {
+        match self {
+            Self::MetalCurbLinks => 1.0,
+            Self::BallBead => 2.0,
+            Self::PearlKandiBeads => 3.0,
+            Self::BraidedCord => 4.0,
+            Self::Ribbon => 5.0,
+            Self::NeonWire => 6.0,
+            Self::CustomSegment => 7.0,
+        }
+    }
+}
+
+/// Top clasp / anchor fastener styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaspStyle {
+    Lobster,
+    SplitRing,
+    Magnetic,
+    RibbonBow,
+}
+
+impl ClaspStyle {
+    /// All selectable clasp styles in UI display order.
+    pub const ALL: [Self; 4] = [
+        Self::Lobster,
+        Self::SplitRing,
+        Self::Magnetic,
+        Self::RibbonBow,
+    ];
+
+    /// Human-readable label for Studio UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lobster => "Lobster",
+            Self::SplitRing => "Split Ring",
+            Self::Magnetic => "Magnetic",
+            Self::RibbonBow => "Ribbon Bow",
+        }
+    }
+
+    fn shader_mode(self) -> f32 {
+        match self {
+            Self::Lobster => 8.0,
+            Self::SplitRing => 9.0,
+            Self::Magnetic => 10.0,
+            Self::RibbonBow => 11.0,
+        }
+    }
+}
+
+/// Live visual & structural configuration of a charm and its chain.
+#[derive(Debug, Clone)]
+pub struct CharmAppearance {
+    /// RGBA charm texture (starter Evil Eye or user-imported PNG).
+    pub charm_image: Arc<RgbaImage>,
+    /// Normalized `[0.0, 1.0]` keyring/hook anchor inside `charm_image`.
+    pub anchor_point: Vec2,
+    /// Visual display scale multiplier (`0.4..=2.2`).
+    pub scale: f32,
+    /// Soft drop shadow opacity (`0.0..=1.0`).
+    pub drop_shadow: f32,
+    /// Diagonal gloss sheen intensity (`0.0..=1.0`).
+    pub sheen: f32,
+    /// Chain visual style.
+    pub chain_style: ChainStyle,
+    /// Number of links (`2..=24`).
+    pub chain_links: usize,
+    /// Chain thickness multiplier (`0.5..=2.2`).
+    pub chain_thickness: f32,
+    /// sRGB RGBA tint color for the chain and clasp.
+    pub chain_color: [f32; 4],
+    /// Top anchor clasp style.
+    pub clasp_style: ClaspStyle,
+    /// Optional repeating link segment RGBA image used when `chain_style == ChainStyle::CustomSegment`.
+    pub custom_segment_image: Option<Arc<RgbaImage>>,
+    /// Whether to apply `chain_color` tinting to custom link PNGs (`false` preserves original colors).
+    pub tint_custom_segment: bool,
+}
+
+impl Default for CharmAppearance {
+    fn default() -> Self {
+        Self {
+            charm_image: Arc::new(generate_starter_evil_eye_charm()),
+            anchor_point: Vec2::new(0.5, 0.14),
+            scale: 1.0,
+            drop_shadow: 0.45,
+            sheen: 0.25,
+            chain_style: ChainStyle::MetalCurbLinks,
+            chain_links: 8,
+            chain_thickness: 1.0,
+            chain_color: [0.96, 0.78, 0.34, 1.0],
+            clasp_style: ClaspStyle::Lobster,
+            custom_segment_image: None,
+            tint_custom_segment: false,
+        }
+    }
+}
+
+impl CharmAppearance {
+    /// Logical display size in pixels, preserving the imported image's aspect ratio.
+    pub fn charm_display_size(&self) -> Vec2 {
+        let (w, h) = self.charm_image.dimensions();
+        let w = w.max(1) as f32;
+        let h = h.max(1) as f32;
+        let max_dim = w.max(h);
+        let target = BASE_CHARM_LOGICAL_SIZE * self.scale.clamp(0.25, 3.0);
+        Vec2::new(target * (w / max_dim), target * (h / max_dim))
+    }
+
+    /// Local offset from the charm center to the keyring/hook attachment point in logical pixels.
+    pub fn charm_hook_offset(&self) -> Vec2 {
+        let size = self.charm_display_size();
+        let clamped = self.anchor_point.clamp(Vec2::ZERO, Vec2::ONE);
+        (clamped - Vec2::splat(0.5)) * size
+    }
+}
+
+/// Suggests an initial normalized `[0.0, 1.0]` keyring/hook anchor near the top opaque edge
+/// of a newly imported transparent PNG.
+pub fn suggest_anchor_point(img: &RgbaImage) -> Vec2 {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Vec2::new(0.5, 0.12);
+    }
+    for y in 0..h {
+        let mut sum_x = 0.0f32;
+        let mut count = 0u32;
+        for x in 0..w {
+            if img.get_pixel(x, y).0[3] >= 48 {
+                sum_x += x as f32 + 0.5;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let norm_x = (sum_x / count as f32) / w as f32;
+            let norm_y = ((y as f32 + 2.0) / h as f32).clamp(0.03, 0.9);
+            return Vec2::new(norm_x.clamp(0.05, 0.95), norm_y);
+        }
+    }
+    Vec2::new(0.5, 0.12)
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     screen_size: [f32; 2],
-    _pad: [f32; 2],
+    encode_srgb: f32,
+    _pad: f32,
 }
 
 #[repr(C)]
@@ -45,7 +233,7 @@ struct Vertex {
     pos: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
-    mode: f32,
+    params: [f32; 4],
 }
 
 impl Vertex {
@@ -53,7 +241,7 @@ impl Vertex {
         0 => Float32x2,
         1 => Float32x2,
         2 => Float32x4,
-        3 => Float32,
+        3 => Float32x4,
     ];
 
     fn layout() -> wgpu::VertexBufferLayout<'static> {
@@ -72,11 +260,30 @@ pub struct CharmHitMask {
     height: u32,
     alpha: Vec<u8>,
     logical_size: Vec2,
+    chain_hit_radius: f32,
 }
 
 impl CharmHitMask {
+    /// Builds a hit-test mask directly from a `CharmAppearance`.
+    pub fn from_appearance(appearance: &CharmAppearance) -> Self {
+        Self::from_image_and_thickness(
+            &appearance.charm_image,
+            appearance.charm_display_size(),
+            appearance.chain_thickness,
+        )
+    }
+
     /// Builds a hit-test mask from an RGBA charm image and its target logical display size.
     pub fn from_image(img: &RgbaImage, logical_size: Vec2) -> Self {
+        Self::from_image_and_thickness(img, logical_size, 1.0)
+    }
+
+    /// Builds a hit-test mask with explicit chain thickness scaling.
+    pub fn from_image_and_thickness(
+        img: &RgbaImage,
+        logical_size: Vec2,
+        chain_thickness: f32,
+    ) -> Self {
         let (width, height) = img.dimensions();
         let alpha = img.pixels().map(|p| p.0[3]).collect();
         Self {
@@ -84,6 +291,7 @@ impl CharmHitMask {
             height,
             alpha,
             logical_size,
+            chain_hit_radius: (8.0 * chain_thickness.clamp(0.5, 2.5)).max(6.0),
         }
     }
 
@@ -103,13 +311,13 @@ impl CharmHitMask {
 
     /// Returns `true` if `point` is over the draggable top anchor clasp.
     pub fn hit_test_anchor(&self, point: Vec2, physics: &CharmPhysics) -> bool {
-        point.distance(physics.anchor() + Vec2::new(0.0, 7.0)) <= 13.0
+        point.distance(physics.anchor() + Vec2::new(0.0, 9.0)) <= 14.0
     }
 
     fn hit_test_chain(&self, point: Vec2, physics: &CharmPhysics) -> bool {
         let nodes = physics.nodes();
         for pair in nodes.windows(2) {
-            if dist_to_segment(point, pair[0], pair[1]) <= 8.0 {
+            if dist_to_segment(point, pair[0], pair[1]) <= self.chain_hit_radius {
                 return true;
             }
         }
@@ -120,7 +328,6 @@ impl CharmHitMask {
         if self.width == 0 || self.height == 0 {
             return false;
         }
-        // Transform point from world coordinates into local unrotated charm space.
         let local = rotate_vec2(point - center, -angle);
         let half = self.logical_size * 0.5;
         if local.x < -half.x || local.x > half.x || local.y < -half.y || local.y > half.y {
@@ -160,19 +367,18 @@ pub fn generate_starter_evil_eye_charm() -> RgbaImage {
             if d < 62.0 {
                 let edge_aa = (62.0 - d).clamp(0.0, 1.5) / 1.5;
                 let base = if d > 55.5 {
-                    [0.95, 0.77, 0.33, edge_aa] // Gold rim
+                    [0.95, 0.77, 0.33, edge_aa]
                 } else if d > 36.0 {
-                    [0.09, 0.25, 0.62, edge_aa] // Deep cobalt blue
+                    [0.09, 0.25, 0.62, edge_aa]
                 } else if d > 22.0 {
-                    [0.97, 0.98, 1.0, edge_aa] // Crisp white ring
+                    [0.97, 0.98, 1.0, edge_aa]
                 } else if d > 11.5 {
-                    [0.24, 0.68, 0.95, edge_aa] // Cerulean iris
+                    [0.24, 0.68, 0.95, edge_aa]
                 } else {
-                    [0.06, 0.08, 0.14, edge_aa] // Dark pupil
+                    [0.06, 0.08, 0.14, edge_aa]
                 };
                 color = blend_over(color, base);
 
-                // Subtle specular gloss highlight in upper-left.
                 let spec_d = p.distance(Vec2::new(cx - 14.0, cy - 16.0));
                 if spec_d < 10.0 && d < 54.0 {
                     let s_alpha = ((10.0 - spec_d) / 10.0).powi(2) * 0.55;
@@ -195,24 +401,254 @@ pub fn generate_starter_evil_eye_charm() -> RgbaImage {
     img
 }
 
-/// Shared `wgpu` overlay renderer for chains and charms.
+/// Core shared `wgpu` rendering pipeline for chains, clasps, shadows, and charms.
+///
+/// Used directly by both `CharmRenderer` (desktop overlay) and `charm-studio` (live preview).
+pub struct CharmSceneRenderer {
+    target_format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    texture_bgl: wgpu::BindGroupLayout,
+    charm_bind_group: wgpu::BindGroup,
+    link_bind_group: wgpu::BindGroup,
+    vertex_buffer: wgpu::Buffer,
+    vertex_capacity: usize,
+}
+
+impl CharmSceneRenderer {
+    /// Creates the shared `CharmSceneRenderer` pipeline targeting `target_format`.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        appearance: &CharmAppearance,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("charm-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let uniforms = Uniforms {
+            screen_size: [1280.0, 720.0],
+            encode_srgb: if target_format.is_srgb() { 0.0 } else { 1.0 },
+            _pad: 0.0,
+        };
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("uniform-buffer"),
+            contents: bytemuck::bytes_of(&uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("uniform-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniform-bg"),
+            layout: &uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("charm-tex-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let charm_bind_group = create_texture_bind_group(
+            device,
+            queue,
+            &texture_bgl,
+            "charm-tex",
+            &appearance.charm_image,
+        );
+        let fallback_link = RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]));
+        let link_img = appearance
+            .custom_segment_image
+            .as_deref()
+            .unwrap_or(&fallback_link);
+        let link_bind_group =
+            create_texture_bind_group(device, queue, &texture_bgl, "link-tex", link_img);
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("charm-pipeline-layout"),
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl), Some(&texture_bgl)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("charm-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(Vertex::layout())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let vertex_capacity = 512;
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("charm-vertices"),
+            size: (vertex_capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            target_format,
+            pipeline,
+            uniform_buffer,
+            uniform_bind_group,
+            texture_bgl,
+            charm_bind_group,
+            link_bind_group,
+            vertex_buffer,
+            vertex_capacity,
+        }
+    }
+
+    /// Uploads a new charm RGBA texture to the GPU (clamped to `device.limits()`).
+    pub fn set_charm_image(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, img: &RgbaImage) {
+        self.charm_bind_group =
+            create_texture_bind_group(device, queue, &self.texture_bgl, "charm-tex", img);
+    }
+
+    /// Uploads a new custom repeating chain-link PNG (or resets to placeholder when `None`).
+    pub fn set_custom_link_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        img: Option<&RgbaImage>,
+    ) {
+        let fallback = RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]));
+        let src = img.unwrap_or(&fallback);
+        self.link_bind_group =
+            create_texture_bind_group(device, queue, &self.texture_bgl, "link-tex", src);
+    }
+
+    /// Encodes a render pass drawing the chain, clasp, shadow, and charm onto `target_view`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        clear_color: wgpu::Color,
+        logical_size: Vec2,
+        physics: &CharmPhysics,
+        appearance: &CharmAppearance,
+    ) {
+        let uniforms = Uniforms {
+            screen_size: [logical_size.x.max(1.0), logical_size.y.max(1.0)],
+            encode_srgb: if self.target_format.is_srgb() {
+                0.0
+            } else {
+                1.0
+            },
+            _pad: 0.0,
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        let vertices = build_scene_vertices(physics, appearance);
+        if vertices.len() > self.vertex_capacity {
+            self.vertex_capacity = vertices.len().next_power_of_two();
+            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("charm-vertices"),
+                size: (self.vertex_capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("charm-render-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+        pass.set_bind_group(1, &self.charm_bind_group, &[]);
+        pass.set_bind_group(2, &self.link_bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.draw(0..vertices.len() as u32, 0..1);
+    }
+}
+
+/// Desktop transparent overlay `wgpu` renderer owning the window surface and GPU device.
 pub struct CharmRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    uniform_buffer: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
-    charm_bind_group: wgpu::BindGroup,
-    vertex_buffer: wgpu::Buffer,
-    vertex_capacity: usize,
     scale_factor: f32,
+    scene: CharmSceneRenderer,
 }
 
 impl CharmRenderer {
-    /// Initializes `wgpu` on the given window and uploads the initial charm texture.
-    pub fn new(window: Arc<Window>, charm_image: &RgbaImage) -> Result<Self, RenderError> {
+    /// Initializes `wgpu` on the given window and uploads the initial charm appearance.
+    pub fn new(window: Arc<Window>, appearance: &CharmAppearance) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
             .create_surface(window.clone())
@@ -275,124 +711,27 @@ impl CharmRenderer {
         };
         surface.configure(&device, &config);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("charm-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
-        });
-
-        let uniforms = Uniforms {
-            screen_size: [width as f32 / scale_factor, height as f32 / scale_factor],
-            _pad: [0.0; 2],
-        };
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("uniform-buffer"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("uniform-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("uniform-bg"),
-            layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
-
-        let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("charm-tex-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let charm_bind_group = create_charm_bind_group(&device, &queue, &texture_bgl, charm_image);
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("charm-pipeline-layout"),
-            bind_group_layouts: &[Some(&uniform_bgl), Some(&texture_bgl)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("charm-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(Vertex::layout())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let vertex_capacity = 512;
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("charm-vertices"),
-            size: (vertex_capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let scene = CharmSceneRenderer::new(&device, &queue, format, appearance);
 
         Ok(Self {
             surface,
             device,
             queue,
             config,
-            pipeline,
-            uniform_buffer,
-            uniform_bind_group,
-            charm_bind_group,
-            vertex_buffer,
-            vertex_capacity,
             scale_factor,
+            scene,
         })
+    }
+
+    /// Uploads updated charm & custom-link textures when edited in Studio.
+    pub fn sync_textures(&mut self, appearance: &CharmAppearance) {
+        self.scene
+            .set_charm_image(&self.device, &self.queue, &appearance.charm_image);
+        self.scene.set_custom_link_image(
+            &self.device,
+            &self.queue,
+            appearance.custom_segment_image.as_deref(),
+        );
     }
 
     /// Resizes the `wgpu` surface and updates logical screen dimensions.
@@ -404,34 +743,12 @@ impl CharmRenderer {
         self.config.height = height;
         self.scale_factor = scale_factor.max(0.5);
         self.surface.configure(&self.device, &self.config);
-        let uniforms = Uniforms {
-            screen_size: [
-                width as f32 / self.scale_factor,
-                height as f32 / self.scale_factor,
-            ],
-            _pad: [0.0; 2],
-        };
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// Renders the hanging chain, clasp, shadow, and rotated charm onto a transparent background.
     ///
     /// Returns `true` if a frame was submitted and presented, or `false` if skipped.
-    pub fn render(&mut self, physics: &CharmPhysics, charm_size: Vec2) -> bool {
-        let vertices = build_scene_vertices(physics, charm_size, self.config.format.is_srgb());
-        if vertices.len() > self.vertex_capacity {
-            self.vertex_capacity = vertices.len().next_power_of_two();
-            self.vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("charm-vertices"),
-                size: (self.vertex_capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        self.queue
-            .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-
+    pub fn render(&mut self, physics: &CharmPhysics, appearance: &CharmAppearance) -> bool {
         let (output, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
@@ -457,29 +774,21 @@ impl CharmRenderer {
                 label: Some("charm-render-encoder"),
             });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("charm-render-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            pass.set_bind_group(1, &self.charm_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.draw(0..vertices.len() as u32, 0..1);
-        }
+        let logical_size = Vec2::new(
+            self.config.width as f32 / self.scale_factor,
+            self.config.height as f32 / self.scale_factor,
+        );
+
+        self.scene.render_to_view(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            wgpu::Color::TRANSPARENT,
+            logical_size,
+            physics,
+            appearance,
+        );
 
         drop(view);
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -491,12 +800,26 @@ impl CharmRenderer {
     }
 }
 
-fn create_charm_bind_group(
+fn clamp_image_to_device_limit(img: &RgbaImage, max_dim: u32) -> std::borrow::Cow<'_, RgbaImage> {
+    let (w, h) = img.dimensions();
+    if w <= max_dim && h <= max_dim {
+        return std::borrow::Cow::Borrowed(img);
+    }
+    let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
+    let nw = ((w as f32 * scale) as u32).max(1);
+    let nh = ((h as f32 * scale) as u32).max(1);
+    std::borrow::Cow::Owned(image::imageops::resize(img, nw, nh, FilterType::Triangle))
+}
+
+fn create_texture_bind_group(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
-    img: &RgbaImage,
+    label: &str,
+    raw_img: &RgbaImage,
 ) -> wgpu::BindGroup {
+    let max_dim = device.limits().max_texture_dimension_2d.max(256);
+    let img = clamp_image_to_device_limit(raw_img, max_dim);
     let (width, height) = img.dimensions();
     let tex_size = wgpu::Extent3d {
         width: width.max(1),
@@ -504,7 +827,7 @@ fn create_charm_bind_group(
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("charm-texture"),
+        label: Some(label),
         size: tex_size,
         mip_level_count: 1,
         sample_count: 1,
@@ -537,7 +860,7 @@ fn create_charm_bind_group(
     });
 
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("charm-tex-bg"),
+        label: Some(label),
         layout,
         entries: &[
             wgpu::BindGroupEntry {
@@ -552,39 +875,59 @@ fn create_charm_bind_group(
     })
 }
 
-fn build_scene_vertices(
-    physics: &CharmPhysics,
-    charm_size: Vec2,
-    srgb_target: bool,
-) -> Vec<Vertex> {
+fn build_scene_vertices(physics: &CharmPhysics, appearance: &CharmAppearance) -> Vec<Vertex> {
     let nodes = physics.nodes();
     let mut verts = Vec::with_capacity(nodes.len() * 6 + 18);
-    let to_target = |c: [f32; 4]| {
-        if srgb_target {
-            [
-                srgb_to_linear(c[0]),
-                srgb_to_linear(c[1]),
-                srgb_to_linear(c[2]),
-                c[3],
-            ]
-        } else {
-            c
-        }
+    let to_linear = |c: [f32; 4]| {
+        [
+            srgb_to_linear(c[0]),
+            srgb_to_linear(c[1]),
+            srgb_to_linear(c[2]),
+            c[3],
+        ]
     };
 
-    // 1. Soft drop shadow underneath the charm.
+    let charm_size = appearance.charm_display_size();
+    let charm_aspect = (charm_size.x / charm_size.y.max(1.0)).clamp(0.1, 10.0);
     let center = physics.charm_center();
     let angle = physics.angle();
-    push_rotated_quad(
-        &mut verts,
-        center + Vec2::new(4.0, 7.0),
-        charm_size,
-        angle,
-        [0.0, 0.0, 0.0, 0.28],
-        0.0,
-    );
 
-    // 2. Chain links along Verlet segments.
+    // 1. Soft blurred drop shadow underneath the charm with padded UVs to avoid edge clipping.
+    if appearance.drop_shadow > 0.01 {
+        let pad = 0.06f32;
+        push_rotated_quad_uv(
+            &mut verts,
+            center + Vec2::new(4.0, 7.0) * appearance.scale.max(0.5),
+            charm_size * (1.0 + 2.0 * pad),
+            angle,
+            [0.0, 0.0, 0.0, appearance.drop_shadow.clamp(0.0, 1.0) * 0.65],
+            [12.0, 0.0, 0.0, 0.0],
+            [
+                [-pad, -pad],
+                [1.0 + pad, -pad],
+                [1.0 + pad, 1.0 + pad],
+                [-pad, 1.0 + pad],
+            ],
+        );
+    }
+
+    // 2. Chain segments along Verlet nodes.
+    let base_tint = appearance.chain_color;
+    let thickness = appearance.chain_thickness.clamp(0.4, 2.5);
+    let custom_link_img = if appearance.chain_style == ChainStyle::CustomSegment {
+        appearance.custom_segment_image.as_deref()
+    } else {
+        None
+    };
+    let effective_style = if custom_link_img.is_some() {
+        ChainStyle::CustomSegment
+    } else if appearance.chain_style == ChainStyle::CustomSegment {
+        ChainStyle::MetalCurbLinks
+    } else {
+        appearance.chain_style
+    };
+    let chain_mode = effective_style.shader_mode();
+
     for (i, pair) in nodes.windows(2).enumerate() {
         let a = pair[0];
         let b = pair[1];
@@ -592,27 +935,86 @@ fn build_scene_vertices(
         let delta = b - a;
         let seg_angle = delta.y.atan2(delta.x);
         let len = delta.length().max(4.0) + 4.0;
-        let width = if i % 2 == 0 { 10.0 } else { 7.5 };
-        let tint = to_target(if i % 2 == 0 {
-            [0.98, 0.80, 0.36, 1.0]
+
+        if let Some(link_img) = custom_link_img {
+            // Upright link convention: segment runs along local +X (seg_angle), so map PNG
+            // vertical V axis along +X (TL=[0,0] at `a`-left, TR=[0,1] at `b`-left, etc.)
+            // and preserve the custom link PNG's aspect ratio.
+            let (lw, lh) = link_img.dimensions();
+            let aspect = (lw.max(1) as f32 / lh.max(1) as f32).clamp(0.2, 4.0);
+            let width = (len * aspect * thickness).clamp(4.0, 48.0);
+            let tint = if appearance.tint_custom_segment {
+                to_linear(base_tint)
+            } else {
+                [1.0, 1.0, 1.0, base_tint[3]]
+            };
+            push_rotated_quad_uv(
+                &mut verts,
+                mid,
+                Vec2::new(len, width),
+                seg_angle,
+                tint,
+                [chain_mode, i as f32, thickness, 0.0],
+                [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]],
+            );
         } else {
-            [0.86, 0.67, 0.25, 1.0]
-        });
-        push_rotated_quad(&mut verts, mid, Vec2::new(len, width), seg_angle, tint, 1.0);
+            let base_w = match effective_style {
+                ChainStyle::MetalCurbLinks => {
+                    if i % 2 == 0 {
+                        10.5
+                    } else {
+                        8.0
+                    }
+                }
+                ChainStyle::BallBead => 9.0,
+                ChainStyle::PearlKandiBeads => 12.5,
+                ChainStyle::BraidedCord => 8.5,
+                ChainStyle::Ribbon => 11.0,
+                ChainStyle::NeonWire => 13.0,
+                ChainStyle::CustomSegment => 14.0,
+            };
+            let shade = match effective_style {
+                ChainStyle::MetalCurbLinks if i % 2 == 1 => 0.86,
+                ChainStyle::PearlKandiBeads if i % 2 == 1 => 0.94,
+                _ => 1.0,
+            };
+            let seg_color = to_linear([
+                (base_tint[0] * shade).clamp(0.0, 1.0),
+                (base_tint[1] * shade).clamp(0.0, 1.0),
+                (base_tint[2] * shade).clamp(0.0, 1.0),
+                base_tint[3],
+            ]);
+            push_rotated_quad(
+                &mut verts,
+                mid,
+                Vec2::new(len, base_w * thickness),
+                seg_angle,
+                seg_color,
+                [chain_mode, i as f32, thickness, 0.0],
+            );
+        }
     }
 
-    // 3. Top clasp disc pinned to the monitor top edge.
+    // 3. Top clasp pinned cleanly inside the monitor top edge without clipping.
+    let clasp_size = Vec2::splat(16.0 * thickness.clamp(0.8, 1.5));
     push_rotated_quad(
         &mut verts,
-        physics.anchor() + Vec2::new(0.0, 5.0),
-        Vec2::new(15.0, 15.0),
+        physics.anchor() + Vec2::new(0.0, clasp_size.y * 0.5 + 1.0),
+        clasp_size,
         0.0,
-        to_target([0.95, 0.77, 0.34, 1.0]),
-        2.0,
+        to_linear(base_tint),
+        [appearance.clasp_style.shader_mode(), 0.0, thickness, 0.0],
     );
 
-    // 4. Main charm texture quad.
-    push_rotated_quad(&mut verts, center, charm_size, angle, [1.0; 4], 0.0);
+    // 4. Main charm texture quad with world-space gloss sheen.
+    push_rotated_quad(
+        &mut verts,
+        center,
+        charm_size,
+        angle,
+        [1.0; 4],
+        [0.0, appearance.sheen.clamp(0.0, 1.0), angle, charm_aspect],
+    );
 
     verts
 }
@@ -632,7 +1034,27 @@ fn push_rotated_quad(
     size: Vec2,
     angle: f32,
     color: [f32; 4],
-    mode: f32,
+    params: [f32; 4],
+) {
+    push_rotated_quad_uv(
+        out,
+        center,
+        size,
+        angle,
+        color,
+        params,
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    );
+}
+
+fn push_rotated_quad_uv(
+    out: &mut Vec<Vertex>,
+    center: Vec2,
+    size: Vec2,
+    angle: f32,
+    color: [f32; 4],
+    params: [f32; 4],
+    uvs: [[f32; 2]; 4],
 ) {
     let hw = size.x * 0.5;
     let hh = size.y * 0.5;
@@ -643,27 +1065,27 @@ fn push_rotated_quad(
 
     let v_tl = Vertex {
         pos: [tl.x, tl.y],
-        uv: [0.0, 0.0],
+        uv: uvs[0],
         color,
-        mode,
+        params,
     };
     let v_tr = Vertex {
         pos: [tr.x, tr.y],
-        uv: [1.0, 0.0],
+        uv: uvs[1],
         color,
-        mode,
+        params,
     };
     let v_br = Vertex {
         pos: [br.x, br.y],
-        uv: [1.0, 1.0],
+        uv: uvs[2],
         color,
-        mode,
+        params,
     };
     let v_bl = Vertex {
         pos: [bl.x, bl.y],
-        uv: [0.0, 1.0],
+        uv: uvs[3],
         color,
-        mode,
+        params,
     };
 
     out.extend_from_slice(&[v_tl, v_tr, v_br, v_tl, v_br, v_bl]);
@@ -712,8 +1134,30 @@ mod tests {
         let physics = CharmPhysics::new(PhysicsConfig::default());
 
         assert!(mask.hit_test(physics.charm_center(), &physics));
-        assert!(mask.hit_test(physics.anchor() + Vec2::new(0.0, 6.0), &physics));
+        assert!(mask.hit_test(physics.anchor() + Vec2::new(0.0, 8.0), &physics));
         assert!(!mask.hit_test(Vec2::new(10.0, 10.0), &physics));
+    }
+
+    #[test]
+    fn appearance_preserves_aspect_ratio_and_computes_hook_offset() {
+        let wide = RgbaImage::from_pixel(200, 100, image::Rgba([255, 0, 0, 255]));
+        let app = CharmAppearance {
+            charm_image: Arc::new(wide),
+            anchor_point: Vec2::new(0.5, 0.1),
+            scale: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(app.charm_display_size(), Vec2::new(96.0, 48.0));
+        assert_eq!(app.charm_hook_offset(), Vec2::new(0.0, -19.2));
+    }
+
+    #[test]
+    fn suggest_anchor_point_finds_top_opaque_pixel() {
+        let mut img = RgbaImage::new(64, 64);
+        img.put_pixel(32, 8, image::Rgba([255, 255, 255, 255]));
+        let suggested = suggest_anchor_point(&img);
+        assert!((suggested.x - 0.5).abs() < 0.05);
+        assert!(suggested.y > 0.1 && suggested.y < 0.25);
     }
 
     #[test]
@@ -721,5 +1165,12 @@ mod tests {
         assert_eq!(srgb_to_linear(0.0), 0.0);
         assert!((srgb_to_linear(1.0) - 1.0).abs() < 1e-5);
         assert!(srgb_to_linear(0.5) < 0.25);
+    }
+
+    #[test]
+    fn clamp_image_to_device_limit_downscales_oversized_images() {
+        let big = RgbaImage::from_pixel(4096, 2048, image::Rgba([255, 0, 0, 255]));
+        let clamped = clamp_image_to_device_limit(&big, 2048);
+        assert_eq!(clamped.dimensions(), (2048, 1024));
     }
 }
