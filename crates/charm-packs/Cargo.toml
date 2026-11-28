@@ -8,6 +8,11 @@ license.workspace = true
 charm-physics = { path = "../charm-physics" }
 charm-render = { path = "../charm-render" }
 directories.workspace = true
+image.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+glam.workspace = true

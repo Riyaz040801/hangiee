@@ -33,3 +33,4 @@ serde_json = "1.0"
 tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
 wgpu = "30.0"
 winit = "0.30.13"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }

@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "evil-eye",
+  "name": "Evil Eye",
+  "author": "Riyaz",
+  "version": "1.0.0",
+  "charmImage": "charm.png",
+  "anchorPoint": {
+    "x": 0.5,
+    "y": 0.14
+  },
+  "scale": 1.0,
+  "visuals": {
+    "dropShadow": 0.45,
+    "sheen": 0.25
+  },
+  "physics": {
+    "mass": 1.1,
+    "damping": 0.988,
+    "breezeSensitivity": 0.6,
+    "maxSwingDeg": 65.0
+  },
+  "defaultChain": {
+    "style": "metal-links",
+    "customSegmentImage": null,
+    "links": 8,
+    "thickness": 1.0,
+    "color": "#FFD166",
+    "clasp": "lobster"
+  },
+  "sound": {
+    "clinkSfx": null,
+    "enabledByDefault": false
+  }
+}
