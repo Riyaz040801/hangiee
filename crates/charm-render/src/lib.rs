@@ -6,6 +6,8 @@ use charm_physics::{CharmPhysics, rotate_vec2};
 use glam::Vec2;
 use image::RgbaImage;
 use image::imageops::FilterType;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
@@ -40,7 +42,7 @@ impl std::fmt::Display for RenderError {
 impl std::error::Error for RenderError {}
 
 /// Built-in procedural chain styles plus custom repeating link PNG support.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChainStyle {
     MetalCurbLinks,
     BallBead,
@@ -90,7 +92,7 @@ impl ChainStyle {
 }
 
 /// Top clasp / anchor fastener styles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaspStyle {
     Lobster,
     SplitRing,
@@ -401,29 +403,44 @@ pub fn generate_starter_evil_eye_charm() -> RgbaImage {
     img
 }
 
+struct CharmTextureSet {
+    charm_bind_group: wgpu::BindGroup,
+    link_bind_group: wgpu::BindGroup,
+}
+
 /// Core shared `wgpu` rendering pipeline for chains, clasps, shadows, and charms.
 ///
-/// Used directly by both `CharmRenderer` (desktop overlay) and `charm-studio` (live preview).
+/// Used directly by both `CharmRenderer` (desktop overlay) and `charm-studio` (live preview),
+/// and supports rendering multiple independent charms in a single render pass.
 pub struct CharmSceneRenderer {
     target_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     texture_bgl: wgpu::BindGroupLayout,
-    charm_bind_group: wgpu::BindGroup,
-    link_bind_group: wgpu::BindGroup,
+    sampler: wgpu::Sampler,
+    textures: HashMap<u64, CharmTextureSet>,
+    fallback_link_image: RgbaImage,
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
 }
 
 impl CharmSceneRenderer {
-    /// Creates the shared `CharmSceneRenderer` pipeline targeting `target_format`.
+    /// Creates the shared `CharmSceneRenderer` pipeline targeting `target_format`,
+    /// optionally pre-uploading an initial charm slot (`id = 0`) for Studio preview.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         appearance: &CharmAppearance,
     ) -> Self {
+        let mut s = Self::new_empty(device, target_format);
+        s.sync_charm_textures(device, queue, 0, appearance);
+        s
+    }
+
+    /// Creates a `CharmSceneRenderer` pipeline without pre-uploading slot `0` (for multi-charm overlays).
+    pub fn new_empty(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("charm-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -485,20 +502,14 @@ impl CharmSceneRenderer {
             ],
         });
 
-        let charm_bind_group = create_texture_bind_group(
-            device,
-            queue,
-            &texture_bgl,
-            "charm-tex",
-            &appearance.charm_image,
-        );
-        let fallback_link = RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]));
-        let link_img = appearance
-            .custom_segment_image
-            .as_deref()
-            .unwrap_or(&fallback_link);
-        let link_bind_group =
-            create_texture_bind_group(device, queue, &texture_bgl, "link-tex", link_img);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("charm-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let fallback_link_image = RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]));
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("charm-pipeline-layout"),
@@ -535,7 +546,7 @@ impl CharmSceneRenderer {
             cache: None,
         });
 
-        let vertex_capacity = 512;
+        let vertex_capacity = 1024;
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("charm-vertices"),
             size: (vertex_capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
@@ -549,33 +560,130 @@ impl CharmSceneRenderer {
             uniform_buffer,
             uniform_bind_group,
             texture_bgl,
-            charm_bind_group,
-            link_bind_group,
+            sampler,
+            textures: HashMap::new(),
+            fallback_link_image,
             vertex_buffer,
             vertex_capacity,
         }
     }
 
-    /// Uploads a new charm RGBA texture to the GPU (clamped to `device.limits()`).
+    /// Uploads a new charm RGBA texture for the default charm slot (`id = 0`).
     pub fn set_charm_image(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, img: &RgbaImage) {
-        self.charm_bind_group =
-            create_texture_bind_group(device, queue, &self.texture_bgl, "charm-tex", img);
+        let charm_bg = create_texture_bind_group(
+            device,
+            queue,
+            &self.texture_bgl,
+            &self.sampler,
+            "charm-tex-0",
+            img,
+        );
+        if let Some(entry) = self.textures.get_mut(&0) {
+            entry.charm_bind_group = charm_bg;
+        } else {
+            let link_bg = create_texture_bind_group(
+                device,
+                queue,
+                &self.texture_bgl,
+                &self.sampler,
+                "link-tex-0",
+                &self.fallback_link_image,
+            );
+            self.textures.insert(
+                0,
+                CharmTextureSet {
+                    charm_bind_group: charm_bg,
+                    link_bind_group: link_bg,
+                },
+            );
+        }
     }
 
-    /// Uploads a new custom repeating chain-link PNG (or resets to placeholder when `None`).
+    /// Uploads a new custom repeating chain-link PNG for the default charm slot (`id = 0`).
     pub fn set_custom_link_image(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         img: Option<&RgbaImage>,
     ) {
-        let fallback = RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]));
-        let src = img.unwrap_or(&fallback);
-        self.link_bind_group =
-            create_texture_bind_group(device, queue, &self.texture_bgl, "link-tex", src);
+        let src = img.unwrap_or(&self.fallback_link_image);
+        let link_bg = create_texture_bind_group(
+            device,
+            queue,
+            &self.texture_bgl,
+            &self.sampler,
+            "link-tex-0",
+            src,
+        );
+        if let Some(entry) = self.textures.get_mut(&0) {
+            entry.link_bind_group = link_bg;
+        } else {
+            let charm_bg = create_texture_bind_group(
+                device,
+                queue,
+                &self.texture_bgl,
+                &self.sampler,
+                "charm-tex-0",
+                &self.fallback_link_image,
+            );
+            self.textures.insert(
+                0,
+                CharmTextureSet {
+                    charm_bind_group: charm_bg,
+                    link_bind_group: link_bg,
+                },
+            );
+        }
     }
 
-    /// Encodes a render pass drawing the chain, clasp, shadow, and charm onto `target_view`.
+    /// Uploads both charm and custom-link textures for a specific charm runtime `id`.
+    pub fn sync_charm_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        appearance: &CharmAppearance,
+    ) {
+        let charm_bg = create_texture_bind_group(
+            device,
+            queue,
+            &self.texture_bgl,
+            &self.sampler,
+            "charm-tex",
+            &appearance.charm_image,
+        );
+        let link_bg = create_texture_bind_group(
+            device,
+            queue,
+            &self.texture_bgl,
+            &self.sampler,
+            "link-tex",
+            appearance
+                .custom_segment_image
+                .as_deref()
+                .unwrap_or(&self.fallback_link_image),
+        );
+        self.textures.insert(
+            id,
+            CharmTextureSet {
+                charm_bind_group: charm_bg,
+                link_bind_group: link_bg,
+            },
+        );
+    }
+
+    /// Returns `true` if GPU textures for `id` are already uploaded.
+    pub fn has_charm_textures(&self, id: u64) -> bool {
+        self.textures.contains_key(&id)
+    }
+
+    /// Releases cached GPU bind groups for charms no longer active on this surface.
+    pub fn prune_unused(&mut self, active_ids: &[u64]) {
+        let keep: HashSet<u64> = active_ids.iter().copied().collect();
+        self.textures.retain(|id, _| keep.contains(id));
+    }
+
+    /// Encodes a render pass drawing a single charm (`id = 0`) onto `target_view`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_to_view(
         &mut self,
@@ -588,6 +696,29 @@ impl CharmSceneRenderer {
         physics: &CharmPhysics,
         appearance: &CharmAppearance,
     ) {
+        self.render_charms_to_view(
+            device,
+            queue,
+            encoder,
+            target_view,
+            clear_color,
+            logical_size,
+            &[(0, physics, appearance)],
+        );
+    }
+
+    /// Encodes a single render pass drawing one or more independent charms onto `target_view`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_charms_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        clear_color: wgpu::Color,
+        logical_size: Vec2,
+        items: &[(u64, &CharmPhysics, &CharmAppearance)],
+    ) {
         let uniforms = Uniforms {
             screen_size: [logical_size.x.max(1.0), logical_size.y.max(1.0)],
             encode_srgb: if self.target_format.is_srgb() {
@@ -599,9 +730,24 @@ impl CharmSceneRenderer {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let vertices = build_scene_vertices(physics, appearance);
-        if vertices.len() > self.vertex_capacity {
-            self.vertex_capacity = vertices.len().next_power_of_two();
+        for (id, _, appearance) in items {
+            if !self.textures.contains_key(id) {
+                self.sync_charm_textures(device, queue, *id, appearance);
+            }
+        }
+
+        let mut all_vertices = Vec::new();
+        let mut draw_ranges: Vec<(u64, u32, u32)> = Vec::with_capacity(items.len());
+        for (id, physics, appearance) in items {
+            let start = all_vertices.len() as u32;
+            let mut verts = build_scene_vertices(physics, appearance);
+            let count = verts.len() as u32;
+            all_vertices.append(&mut verts);
+            draw_ranges.push((*id, start, start + count));
+        }
+
+        if all_vertices.len() > self.vertex_capacity {
+            self.vertex_capacity = all_vertices.len().next_power_of_two();
             self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("charm-vertices"),
                 size: (self.vertex_capacity * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
@@ -609,7 +755,9 @@ impl CharmSceneRenderer {
                 mapped_at_creation: false,
             });
         }
-        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        if !all_vertices.is_empty() {
+            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&all_vertices));
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("charm-render-pass"),
@@ -629,10 +777,17 @@ impl CharmSceneRenderer {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-        pass.set_bind_group(1, &self.charm_bind_group, &[]);
-        pass.set_bind_group(2, &self.link_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..vertices.len() as u32, 0..1);
+
+        for (id, start, end) in draw_ranges {
+            if start < end
+                && let Some(tex) = self.textures.get(&id)
+            {
+                pass.set_bind_group(1, &tex.charm_bind_group, &[]);
+                pass.set_bind_group(2, &tex.link_bind_group, &[]);
+                pass.draw(start..end, 0..1);
+            }
+        }
     }
 }
 
@@ -647,8 +802,8 @@ pub struct CharmRenderer {
 }
 
 impl CharmRenderer {
-    /// Initializes `wgpu` on the given window and uploads the initial charm appearance.
-    pub fn new(window: Arc<Window>, appearance: &CharmAppearance) -> Result<Self, RenderError> {
+    /// Initializes `wgpu` on the given window without pre-uploading slot `0` textures.
+    pub fn new(window: Arc<Window>, _appearance: &CharmAppearance) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
             .create_surface(window.clone())
@@ -711,7 +866,7 @@ impl CharmRenderer {
         };
         surface.configure(&device, &config);
 
-        let scene = CharmSceneRenderer::new(&device, &queue, format, appearance);
+        let scene = CharmSceneRenderer::new_empty(&device, format);
 
         Ok(Self {
             surface,
@@ -723,15 +878,25 @@ impl CharmRenderer {
         })
     }
 
-    /// Uploads updated charm & custom-link textures when edited in Studio.
+    /// Returns `true` if GPU textures for `id` are already cached on this renderer.
+    pub fn has_charm_textures(&self, id: u64) -> bool {
+        self.scene.has_charm_textures(id)
+    }
+
+    /// Uploads updated charm & custom-link textures for the default slot (`id = 0`).
     pub fn sync_textures(&mut self, appearance: &CharmAppearance) {
+        self.sync_charm_textures(0, appearance);
+    }
+
+    /// Uploads updated charm & custom-link textures for a specific charm runtime `id`.
+    pub fn sync_charm_textures(&mut self, id: u64, appearance: &CharmAppearance) {
         self.scene
-            .set_charm_image(&self.device, &self.queue, &appearance.charm_image);
-        self.scene.set_custom_link_image(
-            &self.device,
-            &self.queue,
-            appearance.custom_segment_image.as_deref(),
-        );
+            .sync_charm_textures(&self.device, &self.queue, id, appearance);
+    }
+
+    /// Releases cached GPU bind groups for charms no longer on this monitor overlay.
+    pub fn prune_charms(&mut self, active_ids: &[u64]) {
+        self.scene.prune_unused(active_ids);
     }
 
     /// Resizes the `wgpu` surface and updates logical screen dimensions.
@@ -745,10 +910,15 @@ impl CharmRenderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Renders the hanging chain, clasp, shadow, and rotated charm onto a transparent background.
+    /// Renders a single charm (`id = 0`) onto a transparent background.
+    pub fn render(&mut self, physics: &CharmPhysics, appearance: &CharmAppearance) -> bool {
+        self.render_many(&[(0, physics, appearance)])
+    }
+
+    /// Renders multiple independent charms onto a transparent background in one pass.
     ///
     /// Returns `true` if a frame was submitted and presented, or `false` if skipped.
-    pub fn render(&mut self, physics: &CharmPhysics, appearance: &CharmAppearance) -> bool {
+    pub fn render_many(&mut self, items: &[(u64, &CharmPhysics, &CharmAppearance)]) -> bool {
         let (output, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
@@ -779,15 +949,14 @@ impl CharmRenderer {
             self.config.height as f32 / self.scale_factor,
         );
 
-        self.scene.render_to_view(
+        self.scene.render_charms_to_view(
             &self.device,
             &self.queue,
             &mut encoder,
             &view,
             wgpu::Color::TRANSPARENT,
             logical_size,
-            physics,
-            appearance,
+            items,
         );
 
         drop(view);
@@ -815,6 +984,7 @@ fn create_texture_bind_group(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
     label: &str,
     raw_img: &RgbaImage,
 ) -> wgpu::BindGroup {
@@ -852,12 +1022,6 @@ fn create_texture_bind_group(
         tex_size,
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("charm-sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
 
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
@@ -869,7 +1033,7 @@ fn create_texture_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sampler),
+                resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
     })

@@ -10,10 +10,12 @@ glam.workspace = true
 image.workspace = true
 log.workspace = true
 pollster.workspace = true
+rodio.workspace = true
 tray-icon.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+charm-packs = { path = "../charm-packs" }
 charm-physics = { path = "../charm-physics" }
-charm-render = { path = "../charm-render" }
 charm-platform = { path = "../charm-platform" }
+charm-render = { path = "../charm-render" }
 charm-studio = { path = "../charm-studio" }

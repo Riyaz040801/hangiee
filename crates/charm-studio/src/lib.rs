@@ -1,6 +1,6 @@
 //! On-demand `egui` Customizer Studio window that unloads completely when closed.
 
-use charm_physics::{CharmPhysics, GrabTarget, PhysicsConfig};
+use charm_physics::{AnchorMode, CharmPhysics, GrabTarget, PhysicsConfig};
 use charm_render::{
     ChainStyle, CharmAppearance, CharmSceneRenderer, ClaspStyle, RenderError,
     generate_starter_evil_eye_charm, suggest_anchor_point,
@@ -8,7 +8,7 @@ use charm_render::{
 use glam::Vec2;
 use image::RgbaImage;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -29,18 +29,78 @@ pub enum ImportTarget {
     CustomLinkPng,
 }
 
+/// Summary of a profile displayed in the Studio profile switcher.
+#[derive(Debug, Clone)]
+pub struct StudioProfileSummary {
+    pub id: String,
+    pub name: String,
+}
+
+/// Summary of a charm instance in the active profile.
+#[derive(Debug, Clone)]
+pub struct StudioCharmSummary {
+    pub name: String,
+    pub monitor_index: usize,
+    pub anchor_mode: AnchorMode,
+    pub sfx_enabled: bool,
+}
+
+/// Read/write snapshot passed from `charm-app` to `StudioWindow` for multi-charm,
+/// profile, and comfort settings.
+#[derive(Debug, Clone)]
+pub struct StudioWorkspaceState {
+    pub profiles: Vec<StudioProfileSummary>,
+    pub active_profile_id: String,
+    pub charms: Vec<StudioCharmSummary>,
+    pub selected_charm: usize,
+    pub selected_runtime_id: u64,
+    pub monitor_labels: Vec<String>,
+    pub fullscreen_auto_hide: bool,
+    pub launch_on_startup: bool,
+}
+
+/// High-level workspace/profile actions requested by the user inside Studio.
+#[derive(Debug, Clone)]
+pub enum StudioCommand {
+    SelectProfile(String),
+    NewProfile(String),
+    DuplicateProfile,
+    DeleteProfile(String),
+    SelectCharm(usize),
+    AddCharm,
+    DuplicateCharm,
+    RemoveCharm(usize),
+    RenameSelectedCharm(String),
+    SetSelectedMonitor(usize),
+    SetSelectedAnchorMode(AnchorMode),
+    SetSelectedSfx(bool),
+    SetFullscreenAutoHide(bool),
+    SetLaunchOnStartup(bool),
+}
+
 /// Result emitted by `StudioWindow` for `charm-app` to synchronize the desktop overlay.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 pub struct StudioOutcome {
     /// `true` if any charm appearance slider, chain style, or anchor changed.
     pub appearance_changed: bool,
     /// `true` if the charm or custom-link PNG texture itself changed.
     pub textures_changed: bool,
+    /// Runtime ID of the charm that an import/reset targets (if different or async).
+    pub imported_target_id: Option<u64>,
+    /// Newly imported charm PNG path (for `profiles.json` persistence).
+    pub imported_charm_path: Option<Option<PathBuf>>,
+    /// Newly imported custom link PNG path (for `profiles.json` persistence).
+    pub imported_link_path: Option<Option<PathBuf>>,
+    /// Completed async file picker selection `(target_charm_id, import_target, path)`.
+    pub picked_file: Option<(u64, ImportTarget, PathBuf)>,
+    /// Profile, multi-charm, or comfort commands issued during this frame.
+    pub commands: Vec<StudioCommand>,
     /// `true` if the user closed the Studio window (caller should drop `StudioWindow`).
     pub should_close: bool,
 }
 
 struct PendingFilePick {
+    target_charm_id: u64,
     target: ImportTarget,
     future: Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>,
 }
@@ -83,6 +143,9 @@ pub struct StudioWindow {
     hovered_drop_file: bool,
     pending_pick: Option<PendingFilePick>,
     wake_cb: Arc<dyn Fn() + Send + Sync>,
+    new_profile_name: String,
+    charm_name_buf: String,
+    last_synced_runtime_id: u64,
     status_message: Option<String>,
 }
 
@@ -95,8 +158,8 @@ impl StudioWindow {
     ) -> Result<Self, RenderError> {
         let attrs = Window::default_attributes()
             .with_title("Hangiee — Customization Studio")
-            .with_inner_size(LogicalSize::new(920.0, 620.0))
-            .with_min_inner_size(LogicalSize::new(760.0, 520.0));
+            .with_inner_size(LogicalSize::new(980.0, 680.0))
+            .with_min_inner_size(LogicalSize::new(800.0, 560.0));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -127,7 +190,6 @@ impl StudioWindow {
         let max_texture_dim = device.limits().max_texture_dimension_2d.max(256);
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
-        // egui-wgpu prefers a non-sRGB swapchain format (Bgra8Unorm / Rgba8Unorm).
         let format = caps
             .formats
             .iter()
@@ -184,7 +246,6 @@ impl StudioWindow {
         );
 
         let preview_scale = (window.scale_factor() as f32).clamp(1.0, 4.0);
-        // Rgba8Unorm is required by egui_wgpu::Renderer::register_native_texture.
         let preview_format = wgpu::TextureFormat::Rgba8Unorm;
         let preview_view = create_preview_view(&device, preview_format, preview_scale);
         let preview_tex_id =
@@ -228,6 +289,9 @@ impl StudioWindow {
             hovered_drop_file: false,
             pending_pick: None,
             wake_cb,
+            new_profile_name: String::new(),
+            charm_name_buf: String::new(),
+            last_synced_runtime_id: 0,
             status_message: Some(
                 "Drop any transparent PNG onto this window to customize your charm.".to_string(),
             ),
@@ -237,6 +301,16 @@ impl StudioWindow {
     /// Returns the `WindowId` of this Studio window for event routing.
     pub fn window_id(&self) -> WindowId {
         self.window.id()
+    }
+
+    /// Returns the underlying `winit::window::Window` reference (used for fullscreen ignore list).
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+
+    /// Returns the GPU `max_texture_dimension_2d` limit for PNG validation.
+    pub fn max_texture_dim(&self) -> u32 {
+        self.max_texture_dim
     }
 
     /// Brings an existing Studio window out of minimized state and focuses it.
@@ -251,13 +325,34 @@ impl StudioWindow {
         self.window.request_redraw();
     }
 
+    /// Updates Studio's internal textures & preview physics after switching charms or profiles.
+    pub fn sync_selected_charm(&mut self, appearance: &CharmAppearance) {
+        self.anchor_texture =
+            load_egui_rgba_texture(&self.egui_ctx, "studio-anchor", &appearance.charm_image);
+        self.scene_renderer
+            .set_charm_image(&self.device, &self.queue, &appearance.charm_image);
+        self.scene_renderer.set_custom_link_image(
+            &self.device,
+            &self.queue,
+            appearance.custom_segment_image.as_deref(),
+        );
+        self.sync_preview_physics(appearance);
+        self.window.request_redraw();
+    }
+
+    /// Surfaces an informational or error status message in Studio's bottom status bar.
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.window.request_redraw();
+    }
+
     /// Returns the earliest deadline at which Studio needs a redraw (for `ControlFlow::WaitUntil`).
     pub fn next_repaint_deadline(&self) -> Option<Instant> {
         self.next_repaint_deadline
     }
 
     /// Polls any pending non-blocking file picker dialog and requests a redraw if due.
-    pub fn poll_background(&mut self, appearance: &mut CharmAppearance) -> StudioOutcome {
+    pub fn poll_background(&mut self) -> StudioOutcome {
         let mut outcome = StudioOutcome::default();
 
         if let Some(mut pick) = self.pending_pick.take() {
@@ -266,10 +361,7 @@ impl StudioWindow {
             match pick.future.as_mut().poll(&mut cx) {
                 Poll::Ready(Some(handle)) => {
                     let path = handle.path().to_path_buf();
-                    if self.import_png_path(&path, pick.target, appearance) {
-                        outcome.appearance_changed = true;
-                        outcome.textures_changed = true;
-                    }
+                    outcome.picked_file = Some((pick.target_charm_id, pick.target, path));
                     self.window.request_redraw();
                 }
                 Poll::Ready(None) => {
@@ -300,6 +392,7 @@ impl StudioWindow {
         &mut self,
         event: &WindowEvent,
         appearance: &mut CharmAppearance,
+        workspace: &StudioWorkspaceState,
     ) -> StudioOutcome {
         let mut outcome = StudioOutcome::default();
         let response = self.egui_winit.on_window_event(&self.window, event);
@@ -334,16 +427,32 @@ impl StudioWindow {
             }
             WindowEvent::DroppedFile(path) => {
                 self.hovered_drop_file = false;
-                if self.import_png_path(path, self.drop_mode, appearance) {
+                if self.import_png_path(
+                    path,
+                    self.drop_mode,
+                    workspace.selected_runtime_id,
+                    appearance,
+                    &mut outcome,
+                ) {
                     outcome.appearance_changed = true;
                     outcome.textures_changed = true;
                 }
                 self.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                let frame_out = self.render_frame(appearance);
+                let frame_out = self.render_frame(appearance, workspace);
                 outcome.appearance_changed |= frame_out.appearance_changed;
                 outcome.textures_changed |= frame_out.textures_changed;
+                outcome.commands.extend(frame_out.commands);
+                if frame_out.imported_target_id.is_some() {
+                    outcome.imported_target_id = frame_out.imported_target_id;
+                }
+                if frame_out.imported_charm_path.is_some() {
+                    outcome.imported_charm_path = frame_out.imported_charm_path;
+                }
+                if frame_out.imported_link_path.is_some() {
+                    outcome.imported_link_path = frame_out.imported_link_path;
+                }
             }
             _ => {}
         }
@@ -367,7 +476,7 @@ impl StudioWindow {
         );
     }
 
-    fn start_async_file_pick(&mut self, target: ImportTarget) {
+    fn start_async_file_pick(&mut self, target_charm_id: u64, target: ImportTarget) {
         if self.pending_pick.is_some() {
             return;
         }
@@ -376,6 +485,7 @@ impl StudioWindow {
             .add_filter("PNG Image", &["png"])
             .pick_file();
         self.pending_pick = Some(PendingFilePick {
+            target_charm_id,
             target,
             future: Box::pin(fut),
         });
@@ -385,10 +495,13 @@ impl StudioWindow {
         &mut self,
         path: &Path,
         mode: ImportTarget,
+        target_charm_id: u64,
         appearance: &mut CharmAppearance,
+        outcome: &mut StudioOutcome,
     ) -> bool {
         match load_png_rgba(path, self.max_texture_dim) {
             Ok(img) => {
+                outcome.imported_target_id = Some(target_charm_id);
                 match mode {
                     ImportTarget::CharmPng => {
                         appearance.anchor_point = suggest_anchor_point(&img);
@@ -398,6 +511,7 @@ impl StudioWindow {
                         self.scene_renderer
                             .set_charm_image(&self.device, &self.queue, &arc);
                         appearance.charm_image = arc;
+                        outcome.imported_charm_path = Some(Some(path.to_path_buf()));
                         self.sync_preview_physics(appearance);
                         self.status_message = Some(format!(
                             "Imported charm PNG: {}",
@@ -415,6 +529,7 @@ impl StudioWindow {
                         );
                         appearance.custom_segment_image = Some(arc);
                         appearance.chain_style = ChainStyle::CustomSegment;
+                        outcome.imported_link_path = Some(Some(path.to_path_buf()));
                         self.status_message = Some(format!(
                             "Imported custom link PNG: {}",
                             path.file_name()
@@ -440,7 +555,11 @@ impl StudioWindow {
             .set_charm_hook_offset(appearance.charm_hook_offset());
     }
 
-    fn render_frame(&mut self, appearance: &mut CharmAppearance) -> StudioOutcome {
+    fn render_frame(
+        &mut self,
+        appearance: &mut CharmAppearance,
+        workspace: &StudioWorkspaceState,
+    ) -> StudioOutcome {
         let mut outcome = StudioOutcome::default();
 
         let now = Instant::now();
@@ -462,7 +581,7 @@ impl StudioWindow {
                         ui.label(msg);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label("Changes apply live to desktop overlay");
+                        ui.label("Changes auto-save to profiles.json");
                     });
                 });
             });
@@ -508,10 +627,203 @@ impl StudioWindow {
                         }
                         ui.label("Tip: drag the charm in the preview!");
                     });
+
+                    ui.separator();
+                    ui.heading("Comfort & App");
+                    let mut auto_hide = workspace.fullscreen_auto_hide;
+                    if ui
+                        .checkbox(&mut auto_hide, "Auto-hide in Fullscreen apps & games")
+                        .changed()
+                    {
+                        outcome
+                            .commands
+                            .push(StudioCommand::SetFullscreenAutoHide(auto_hide));
+                    }
+                    let mut autostart = workspace.launch_on_startup;
+                    if ui.checkbox(&mut autostart, "Launch on Startup").changed() {
+                        outcome
+                            .commands
+                            .push(StudioCommand::SetLaunchOnStartup(autostart));
+                    }
                 });
 
             egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Profiles & Multi-Charm section
+                    ui.heading("Profiles & Active Charms");
+                    ui.horizontal(|ui| {
+                        let active_name = workspace
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == workspace.active_profile_id)
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Default");
+                        egui::ComboBox::from_id_salt("profile_combo")
+                            .selected_text(active_name)
+                            .show_ui(ui, |ui| {
+                                for p in &workspace.profiles {
+                                    if ui
+                                        .selectable_label(
+                                            p.id == workspace.active_profile_id,
+                                            &p.name,
+                                        )
+                                        .clicked()
+                                        && p.id != workspace.active_profile_id
+                                    {
+                                        outcome
+                                            .commands
+                                            .push(StudioCommand::SelectProfile(p.id.clone()));
+                                    }
+                                }
+                            });
+                        if ui.button("Duplicate").clicked() {
+                            outcome.commands.push(StudioCommand::DuplicateProfile);
+                        }
+                        if workspace.profiles.len() > 1 && ui.button("Delete").clicked() {
+                            outcome.commands.push(StudioCommand::DeleteProfile(
+                                workspace.active_profile_id.clone(),
+                            ));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_profile_name)
+                                .hint_text("New profile name...")
+                                .desired_width(160.0),
+                        );
+                        let can_save_new = !self.new_profile_name.trim().is_empty();
+                        if ui
+                            .add_enabled(can_save_new, egui::Button::new("+ Save as New Profile"))
+                            .clicked()
+                        {
+                            let name = std::mem::take(&mut self.new_profile_name);
+                            outcome.commands.push(StudioCommand::NewProfile(name));
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let selected_label = workspace
+                            .charms
+                            .get(workspace.selected_charm)
+                            .map(|c| format!("{}: {}", workspace.selected_charm + 1, c.name))
+                            .unwrap_or_else(|| "Charm 1".to_string());
+                        egui::ComboBox::from_label("Editing Charm")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (idx, c) in workspace.charms.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(
+                                            idx == workspace.selected_charm,
+                                            format!("{}: {}", idx + 1, c.name),
+                                        )
+                                        .clicked()
+                                        && idx != workspace.selected_charm
+                                    {
+                                        outcome.commands.push(StudioCommand::SelectCharm(idx));
+                                    }
+                                }
+                            });
+                        if ui.button("+ Add Charm").clicked() {
+                            outcome.commands.push(StudioCommand::AddCharm);
+                        }
+                        if ui.button("Duplicate").clicked() {
+                            outcome.commands.push(StudioCommand::DuplicateCharm);
+                        }
+                        if workspace.charms.len() > 1 && ui.button("Remove").clicked() {
+                            outcome
+                                .commands
+                                .push(StudioCommand::RemoveCharm(workspace.selected_charm));
+                        }
+                    });
+
+                    if let Some(sel) = workspace.charms.get(workspace.selected_charm) {
+                        if self.last_synced_runtime_id != workspace.selected_runtime_id {
+                            self.charm_name_buf = sel.name.clone();
+                            self.last_synced_runtime_id = workspace.selected_runtime_id;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Charm Name:");
+                            let name_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.charm_name_buf)
+                                    .desired_width(180.0),
+                            );
+                            let enter_pressed = name_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (name_resp.lost_focus() || enter_pressed)
+                                && self.charm_name_buf.trim() != sel.name
+                            {
+                                let trimmed = self.charm_name_buf.trim().to_string();
+                                if trimmed.is_empty() {
+                                    self.charm_name_buf = sel.name.clone();
+                                } else {
+                                    self.charm_name_buf = trimmed.clone();
+                                    outcome
+                                        .commands
+                                        .push(StudioCommand::RenameSelectedCharm(trimmed));
+                                }
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            let mon_label = workspace
+                                .monitor_labels
+                                .get(sel.monitor_index)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Monitor {}", sel.monitor_index + 1));
+                            egui::ComboBox::from_label("Monitor")
+                                .selected_text(mon_label)
+                                .show_ui(ui, |ui| {
+                                    for (idx, label) in workspace.monitor_labels.iter().enumerate()
+                                    {
+                                        if ui
+                                            .selectable_label(idx == sel.monitor_index, label)
+                                            .clicked()
+                                            && idx != sel.monitor_index
+                                        {
+                                            outcome
+                                                .commands
+                                                .push(StudioCommand::SetSelectedMonitor(idx));
+                                        }
+                                    }
+                                });
+
+                            let mut mode = sel.anchor_mode;
+                            ui.label("Placement:");
+                            if ui
+                                .selectable_value(&mut mode, AnchorMode::TopEdge, "Top Edge")
+                                .clicked()
+                                && mode != sel.anchor_mode
+                            {
+                                outcome
+                                    .commands
+                                    .push(StudioCommand::SetSelectedAnchorMode(mode));
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut mode,
+                                    AnchorMode::PinAnywhere,
+                                    "Pin Anywhere",
+                                )
+                                .clicked()
+                                && mode != sel.anchor_mode
+                            {
+                                outcome
+                                    .commands
+                                    .push(StudioCommand::SetSelectedAnchorMode(mode));
+                            }
+                        });
+
+                        let mut sfx = sel.sfx_enabled;
+                        if ui
+                            .checkbox(&mut sfx, "Subtle Clink / Chime SFX (per charm)")
+                            .changed()
+                        {
+                            outcome.commands.push(StudioCommand::SetSelectedSfx(sfx));
+                        }
+                    }
+
+                    ui.separator();
                     ui.heading("Charm Importer & Hook Anchor");
                     if self.hovered_drop_file {
                         ui.colored_label(
@@ -541,7 +853,7 @@ impl StudioWindow {
                         );
                     });
 
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.label("Click or drag on the charm below to set the keyring/hook point:");
 
                     let editor_size = egui::vec2(ANCHOR_EDITOR_BOX, ANCHOR_EDITOR_BOX);
@@ -569,7 +881,6 @@ impl StudioWindow {
                         outcome.appearance_changed = true;
                     }
 
-                    // Draw keyring crosshair reticle at current anchor_point inside img_rect.
                     let ax = img_rect.left() + appearance.anchor_point.x * img_rect.width();
                     let ay = img_rect.top() + appearance.anchor_point.y * img_rect.height();
                     let center = egui::pos2(ax, ay);
@@ -736,7 +1047,7 @@ impl StudioWindow {
         });
 
         if let Some(target) = request_pick {
-            self.start_async_file_pick(target);
+            self.start_async_file_pick(workspace.selected_runtime_id, target);
         }
         if auto_detect_anchor {
             appearance.anchor_point = suggest_anchor_point(&appearance.charm_image);
@@ -749,6 +1060,8 @@ impl StudioWindow {
             self.anchor_texture = load_egui_rgba_texture(&self.egui_ctx, "studio-anchor", &starter);
             self.scene_renderer
                 .set_charm_image(&self.device, &self.queue, &starter);
+            outcome.imported_target_id = Some(workspace.selected_runtime_id);
+            outcome.imported_charm_path = Some(None);
             outcome.appearance_changed = true;
             outcome.textures_changed = true;
             self.status_message = Some("Reset charm to starter Evil Eye.".to_string());
@@ -757,6 +1070,8 @@ impl StudioWindow {
             appearance.custom_segment_image = None;
             self.scene_renderer
                 .set_custom_link_image(&self.device, &self.queue, None);
+            outcome.imported_target_id = Some(workspace.selected_runtime_id);
+            outcome.imported_link_path = Some(None);
             outcome.appearance_changed = true;
             outcome.textures_changed = true;
         }
@@ -769,7 +1084,6 @@ impl StudioWindow {
             self.sync_preview_physics(appearance);
         }
 
-        // Schedule next repaint based on both preview physics activity and egui's repaint_delay.
         let egui_delay = full_output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -822,7 +1136,6 @@ impl StudioWindow {
             }
         }
 
-        // Always free retired egui textures even when frame acquisition skipped/reconfigured.
         for id in &full_output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
@@ -847,7 +1160,6 @@ impl StudioWindow {
                 label: Some("studio-render-encoder"),
             });
 
-        // Render shared `CharmSceneRenderer` into offscreen `Rgba8Unorm` preview target.
         self.scene_renderer.render_to_view(
             &self.device,
             &self.queue,
