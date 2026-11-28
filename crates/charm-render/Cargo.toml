@@ -10,6 +10,7 @@ glam.workspace = true
 image.workspace = true
 log.workspace = true
 pollster.workspace = true
+serde.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 charm-physics = { path = "../charm-physics" }

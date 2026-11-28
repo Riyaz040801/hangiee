@@ -1,16 +1,32 @@
-//! Hangiee desktop overlay entry point: transparent overlay, click-through hit testing,
-//! Idle Sleep (0 FPS when settled), system tray controls, and on-demand Customizer Studio.
+//! Hangiee desktop overlay entry point: multi-charm overlays across monitors,
+//! saved profiles (`profiles.json`), per-monitor fullscreen auto-hide, optional clink SFX,
+//! Launch-on-Startup, Idle Sleep (0 FPS), and on-demand Customizer Studio.
 
-use charm_physics::{CharmPhysics, GrabTarget, PhysicsConfig};
+mod sfx;
+
+use charm_packs::{CharmProfileEntry, ProfilesStore};
+use charm_physics::{AnchorMode, CharmPhysics, GrabTarget, PhysicsConfig};
 use charm_platform::{
-    OverlayClickThrough, PointerTracker, configure_overlay_window, overlay_window_attributes,
+    MonitorRect, OverlayClickThrough, PointerTracker, configure_overlay_window,
+    is_autostart_enabled, overlay_window_attributes, set_autostart_enabled,
 };
-use charm_render::{CharmAppearance, CharmHitMask, CharmRenderer};
-use charm_studio::StudioWindow;
+use charm_render::{
+    ChainStyle, CharmAppearance, CharmHitMask, CharmRenderer, generate_starter_evil_eye_charm,
+    suggest_anchor_point,
+};
+use charm_studio::{
+    ImportTarget, StudioCharmSummary, StudioCommand, StudioOutcome, StudioProfileSummary,
+    StudioWindow, StudioWorkspaceState, load_png_rgba,
+};
 use glam::Vec2;
+use sfx::ClinkAudio;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -21,6 +37,8 @@ use winit::window::{Window, WindowId};
 const ANCHOR_EDGE_MARGIN: f32 = 24.0;
 const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const IDLE_HOVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const SFX_COOLDOWN: Duration = Duration::from_millis(380);
 
 #[derive(Debug)]
 enum AppEvent {
@@ -28,83 +46,437 @@ enum AppEvent {
     WakeStudio,
 }
 
+#[derive(Debug, Clone)]
+struct MonitorInfo {
+    name: String,
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    scale_factor: f32,
+}
+
+impl MonitorInfo {
+    fn logical_size(&self) -> Vec2 {
+        Vec2::new(
+            self.size.width as f32 / self.scale_factor.max(0.5),
+            self.size.height as f32 / self.scale_factor.max(0.5),
+        )
+    }
+
+    fn rect(&self) -> MonitorRect {
+        MonitorRect {
+            x: self.position.x,
+            y: self.position.y,
+            width: self.size.width,
+            height: self.size.height,
+        }
+    }
+}
+
+struct CharmRuntime {
+    runtime_id: u64,
+    entry_id: String,
+    name: String,
+    configured_monitor_index: usize,
+    configured_anchor: [f32; 2],
+    monitor_index: usize,
+    charm_image_path: Option<PathBuf>,
+    custom_segment_path: Option<PathBuf>,
+    appearance: CharmAppearance,
+    hit_mask: CharmHitMask,
+    physics: CharmPhysics,
+    sfx_enabled: bool,
+    last_clink: Instant,
+    was_grabbed: bool,
+}
+
+struct MonitorOverlay {
+    window: Arc<Window>,
+    renderer: CharmRenderer,
+    click_through: OverlayClickThrough,
+    fullscreen_hidden: bool,
+    last_cursor: Option<Vec2>,
+    last_cursor_time: Instant,
+    cursor_updated_this_frame: bool,
+    needs_draw: bool,
+}
+
 struct TrayState {
-    _tray: TrayIcon,
+    tray: TrayIcon,
+    _menu: Menu,
     studio_id: MenuId,
     pause_item: MenuItem,
     pause_id: MenuId,
     reload_id: MenuId,
+    fullscreen_item: CheckMenuItem,
+    fullscreen_id: MenuId,
+    autostart_item: CheckMenuItem,
+    autostart_id: MenuId,
     quit_id: MenuId,
+    profile_items: Vec<(String, CheckMenuItem)>,
+    profile_ids: HashMap<MenuId, String>,
 }
 
 struct HangieeApp {
     proxy: EventLoopProxy<AppEvent>,
-    window: Option<Arc<Window>>,
-    renderer: Option<CharmRenderer>,
-    appearance: CharmAppearance,
-    hit_mask: CharmHitMask,
-    physics: CharmPhysics,
-    click_through: OverlayClickThrough,
+    monitors: Vec<MonitorInfo>,
+    overlays: BTreeMap<usize, MonitorOverlay>,
+    charms: Vec<CharmRuntime>,
+    next_runtime_id: u64,
+    selected_charm: usize,
+    store: ProfilesStore,
+    profiles_path: Option<PathBuf>,
     pointer_tracker: PointerTracker,
     studio: Option<StudioWindow>,
     tray: Option<TrayState>,
+    audio: ClinkAudio,
     paused: bool,
+    last_fullscreen_check: Instant,
     last_tick: Instant,
-    last_cursor: Option<Vec2>,
-    last_cursor_time: Instant,
-    cursor_updated_this_frame: bool,
-    needs_initial_draw: bool,
 }
 
 impl HangieeApp {
     fn new(proxy: EventLoopProxy<AppEvent>) -> Self {
-        let appearance = CharmAppearance::default();
+        let profiles_path = ProfilesStore::default_path();
+        let store = profiles_path
+            .as_deref()
+            .map(ProfilesStore::load_from_path)
+            .unwrap_or_default();
+
+        Self {
+            proxy,
+            monitors: Vec::new(),
+            overlays: BTreeMap::new(),
+            charms: Vec::new(),
+            next_runtime_id: 1,
+            selected_charm: 0,
+            store,
+            profiles_path,
+            pointer_tracker: PointerTracker::new(),
+            studio: None,
+            tray: None,
+            audio: ClinkAudio::new(),
+            paused: false,
+            last_fullscreen_check: Instant::now() - FULLSCREEN_POLL_INTERVAL,
+            last_tick: Instant::now(),
+        }
+    }
+
+    fn alloc_runtime_id(&mut self) -> u64 {
+        let id = self.next_runtime_id;
+        self.next_runtime_id += 1;
+        id
+    }
+
+    fn next_charm_entry_id(&self) -> String {
+        let mut idx = self.charms.len() + 1;
+        loop {
+            let candidate = format!("charm-{idx}");
+            if !self.charms.iter().any(|c| c.entry_id == candidate) {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    fn refresh_monitors(&mut self, event_loop: &ActiveEventLoop) {
+        let collected: Vec<MonitorInfo> = event_loop
+            .available_monitors()
+            .enumerate()
+            .map(|(i, m)| MonitorInfo {
+                name: m.name().unwrap_or_else(|| format!("Monitor {}", i + 1)),
+                position: m.position(),
+                size: m.size(),
+                scale_factor: m.scale_factor() as f32,
+            })
+            .collect();
+
+        self.monitors = if collected.is_empty() {
+            vec![MonitorInfo {
+                name: "Primary Monitor".to_string(),
+                position: PhysicalPosition::new(0, 0),
+                size: PhysicalSize::new(1280, 720),
+                scale_factor: 1.0,
+            }]
+        } else {
+            collected
+        };
+
+        // Re-map active monitor indices cleanly if monitor topology changed.
+        let mon_count = self.monitors.len();
+        for c in &mut self.charms {
+            c.monitor_index = c.configured_monitor_index.min(mon_count - 1);
+            let mon_logical = self.monitors[c.monitor_index].logical_size();
+            c.physics.set_anchor_bounds(
+                Vec2::new(ANCHOR_EDGE_MARGIN, 0.0),
+                Vec2::new(
+                    (mon_logical.x - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN),
+                    (mon_logical.y - 40.0).max(40.0),
+                ),
+            );
+        }
+    }
+
+    fn load_charms_from_active_profile(&mut self) {
+        let mon_count = self.monitors.len().max(1);
+        let entries = self.store.active_profile().charms.clone();
+        self.charms.clear();
+
+        for entry in entries {
+            let monitor_index = entry.monitor_index.min(mon_count - 1);
+            let mon_logical = self.monitors[monitor_index].logical_size();
+            let runtime = self.build_charm_runtime(&entry, monitor_index, mon_logical);
+            self.charms.push(runtime);
+        }
+        self.selected_charm = self.selected_charm.min(self.charms.len().saturating_sub(1));
+        self.sync_audio_usage();
+    }
+
+    fn build_charm_runtime(
+        &mut self,
+        entry: &CharmProfileEntry,
+        monitor_index: usize,
+        mon_logical: Vec2,
+    ) -> CharmRuntime {
+        let charm_image = entry
+            .charm_image_path
+            .as_deref()
+            .and_then(|p| load_png_rgba(p, 4096).ok())
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::new(generate_starter_evil_eye_charm()));
+        let custom_segment_image = entry
+            .custom_segment_path
+            .as_deref()
+            .and_then(|p| load_png_rgba(p, 4096).ok())
+            .map(Arc::new);
+
+        let appearance = CharmAppearance {
+            charm_image,
+            anchor_point: Vec2::new(entry.anchor_point[0], entry.anchor_point[1]),
+            scale: entry.scale,
+            drop_shadow: entry.drop_shadow,
+            sheen: entry.sheen,
+            chain_style: entry.chain_style,
+            chain_links: entry.chain_links,
+            chain_thickness: entry.chain_thickness,
+            chain_color: entry.chain_color,
+            clasp_style: entry.clasp_style,
+            custom_segment_image,
+            tint_custom_segment: entry.tint_custom_segment,
+        };
         let hit_mask = CharmHitMask::from_appearance(&appearance);
-        let physics = CharmPhysics::new(PhysicsConfig {
+
+        let min_bounds = Vec2::new(ANCHOR_EDGE_MARGIN, 0.0);
+        let max_bounds = Vec2::new(
+            (mon_logical.x - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN),
+            (mon_logical.y - 40.0).max(40.0),
+        );
+
+        let mut physics = CharmPhysics::new(PhysicsConfig {
+            anchor: Vec2::new(entry.anchor[0], entry.anchor[1]),
+            anchor_mode: entry.anchor_mode,
+            anchor_x_bounds: Some((min_bounds.x, max_bounds.x)),
+            anchor_y_bounds: Some((min_bounds.y, max_bounds.y)),
             link_count: appearance.chain_links,
             charm_hook_offset: appearance.charm_hook_offset(),
             ..Default::default()
         });
+        physics.reset();
 
-        Self {
-            proxy,
-            window: None,
-            renderer: None,
+        CharmRuntime {
+            runtime_id: self.alloc_runtime_id(),
+            entry_id: entry.id.clone(),
+            name: entry.name.clone(),
+            configured_monitor_index: entry.monitor_index,
+            configured_anchor: entry.anchor,
+            monitor_index,
+            charm_image_path: entry.charm_image_path.clone(),
+            custom_segment_path: entry.custom_segment_path.clone(),
             appearance,
             hit_mask,
             physics,
-            click_through: OverlayClickThrough::new(),
-            pointer_tracker: PointerTracker::new(),
-            studio: None,
-            tray: None,
-            paused: false,
-            last_tick: Instant::now(),
-            last_cursor: None,
-            last_cursor_time: Instant::now(),
-            cursor_updated_this_frame: false,
-            needs_initial_draw: true,
+            sfx_enabled: entry.sfx_enabled,
+            last_clink: Instant::now() - SFX_COOLDOWN,
+            was_grabbed: false,
         }
     }
 
-    fn init_tray(&mut self) {
-        if self.tray.is_some() {
-            return;
-        }
-        let menu = Menu::new();
-        let studio_item = MenuItem::new("Open Studio...", true, None);
-        let pause_item = MenuItem::new("Pause", true, None);
-        let reload_item = MenuItem::new("Reload", true, None);
-        let quit_item = MenuItem::new("Quit", true, None);
-        let studio_id = studio_item.id().clone();
-        let pause_id = pause_item.id().clone();
-        let reload_id = reload_item.id().clone();
-        let quit_id = quit_item.id().clone();
+    fn sync_audio_usage(&mut self) {
+        let any_sfx = self.charms.iter().any(|c| c.sfx_enabled);
+        self.audio.release_if_unused(any_sfx);
+    }
 
+    fn sync_active_profile_and_save(&mut self) {
+        let mon_count = self.monitors.len();
+        let entries: Vec<CharmProfileEntry> = self
+            .charms
+            .iter_mut()
+            .map(|c| {
+                // Preserve disconnected monitor assignments and coordinates when a secondary display is unplugged.
+                let (saved_mon, saved_anchor) = if c.configured_monitor_index < mon_count {
+                    let a = [c.physics.anchor().x, c.physics.anchor().y];
+                    c.configured_anchor = a;
+                    (c.monitor_index, a)
+                } else {
+                    (c.configured_monitor_index, c.configured_anchor)
+                };
+
+                CharmProfileEntry {
+                    id: c.entry_id.clone(),
+                    name: c.name.clone(),
+                    monitor_index: saved_mon,
+                    anchor_mode: c.physics.anchor_mode(),
+                    anchor: saved_anchor,
+                    charm_image_path: c.charm_image_path.clone(),
+                    anchor_point: [c.appearance.anchor_point.x, c.appearance.anchor_point.y],
+                    scale: c.appearance.scale,
+                    drop_shadow: c.appearance.drop_shadow,
+                    sheen: c.appearance.sheen,
+                    chain_style: c.appearance.chain_style,
+                    chain_links: c.appearance.chain_links,
+                    chain_thickness: c.appearance.chain_thickness,
+                    chain_color: c.appearance.chain_color,
+                    clasp_style: c.appearance.clasp_style,
+                    custom_segment_path: c.custom_segment_path.clone(),
+                    tint_custom_segment: c.appearance.tint_custom_segment,
+                    sfx_enabled: c.sfx_enabled,
+                }
+            })
+            .collect();
+        self.store.active_profile_mut().charms = entries;
+        if let Some(path) = &self.profiles_path
+            && let Err(err) = self.store.save_to_path(path)
+        {
+            log::warn!("failed to persist profiles.json: {err}");
+        }
+    }
+
+    fn reconcile_monitor_overlays(&mut self, event_loop: &ActiveEventLoop) {
+        let needed: Vec<usize> = {
+            let mut set = std::collections::BTreeSet::new();
+            for c in &self.charms {
+                if c.monitor_index < self.monitors.len() {
+                    set.insert(c.monitor_index);
+                }
+            }
+            set.into_iter().collect()
+        };
+
+        self.overlays.retain(|idx, _| needed.contains(idx));
+
+        for mon_idx in needed {
+            if !self.overlays.contains_key(&mon_idx) {
+                let mon = &self.monitors[mon_idx];
+                let attrs = overlay_window_attributes(
+                    &format!("Hangiee Overlay {}", mon_idx + 1),
+                    mon.position,
+                    mon.size,
+                );
+                let window = match event_loop.create_window(attrs) {
+                    Ok(w) => Arc::new(w),
+                    Err(err) => {
+                        log::error!("failed to create overlay for monitor {mon_idx}: {err}");
+                        continue;
+                    }
+                };
+                configure_overlay_window(&window);
+                let mut click_through = OverlayClickThrough::new();
+                click_through.set_hittest(&window, false);
+                window.set_visible(!self.paused);
+
+                let first_app = self
+                    .charms
+                    .iter()
+                    .find(|c| c.monitor_index == mon_idx)
+                    .map(|c| c.appearance.clone())
+                    .unwrap_or_default();
+                let renderer = match CharmRenderer::new(window.clone(), &first_app) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        log::error!("failed to init renderer for monitor {mon_idx}: {err}");
+                        continue;
+                    }
+                };
+                window.request_redraw();
+                self.overlays.insert(
+                    mon_idx,
+                    MonitorOverlay {
+                        window,
+                        renderer,
+                        click_through,
+                        fullscreen_hidden: false,
+                        last_cursor: None,
+                        last_cursor_time: Instant::now(),
+                        cursor_updated_this_frame: false,
+                        needs_draw: true,
+                    },
+                );
+            }
+
+            if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                let mut active_ids = Vec::new();
+                for c in self.charms.iter().filter(|c| c.monitor_index == mon_idx) {
+                    if !overlay.renderer.has_charm_textures(c.runtime_id) {
+                        overlay
+                            .renderer
+                            .sync_charm_textures(c.runtime_id, &c.appearance);
+                    }
+                    active_ids.push(c.runtime_id);
+                }
+                overlay.renderer.prune_charms(&active_ids);
+                overlay.needs_draw = true;
+                overlay.window.request_redraw();
+            }
+        }
+    }
+
+    fn update_tray_checkmarks(&self) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        tray.pause_item
+            .set_text(if self.paused { "Resume" } else { "Pause" });
+        tray.fullscreen_item
+            .set_checked(self.store.fullscreen_auto_hide);
+        tray.autostart_item.set_checked(is_autostart_enabled());
+        for (pid, item) in &tray.profile_items {
+            item.set_checked(*pid == self.store.active_profile_id);
+        }
+    }
+
+    fn rebuild_tray_menu(&mut self) {
+        let studio_item = MenuItem::new("Open Studio...", true, None);
+        let pause_item = MenuItem::new(if self.paused { "Resume" } else { "Pause" }, true, None);
+        let reload_item = MenuItem::new("Reload", true, None);
+        let fullscreen_item = CheckMenuItem::new(
+            "Fullscreen Auto-Hide",
+            true,
+            self.store.fullscreen_auto_hide,
+            None,
+        );
+        let autostart_item =
+            CheckMenuItem::new("Launch on Startup", true, is_autostart_enabled(), None);
+        let quit_item = MenuItem::new("Quit", true, None);
+
+        let profiles_submenu = Submenu::new("Profiles", true);
+        let mut profile_items = Vec::new();
+        let mut profile_ids = HashMap::new();
+        for p in &self.store.profiles {
+            let item =
+                CheckMenuItem::new(&p.name, true, p.id == self.store.active_profile_id, None);
+            profile_ids.insert(item.id().clone(), p.id.clone());
+            let _ = profiles_submenu.append(&item);
+            profile_items.push((p.id.clone(), item));
+        }
+
+        let menu = Menu::new();
         if let Err(err) = menu.append_items(&[
             &studio_item,
+            &profiles_submenu,
             &PredefinedMenuItem::separator(),
             &pause_item,
             &reload_item,
+            &fullscreen_item,
+            &autostart_item,
             &PredefinedMenuItem::separator(),
             &quit_item,
         ]) {
@@ -112,10 +484,34 @@ impl HangieeApp {
             return;
         }
 
+        let studio_id = studio_item.id().clone();
+        let pause_id = pause_item.id().clone();
+        let reload_id = reload_item.id().clone();
+        let fullscreen_id = fullscreen_item.id().clone();
+        let autostart_id = autostart_item.id().clone();
+        let quit_id = quit_item.id().clone();
+
+        if let Some(existing) = &mut self.tray {
+            existing.tray.set_menu(Some(Box::new(menu.clone())));
+            existing._menu = menu;
+            existing.studio_id = studio_id;
+            existing.pause_item = pause_item;
+            existing.pause_id = pause_id;
+            existing.reload_id = reload_id;
+            existing.fullscreen_item = fullscreen_item;
+            existing.fullscreen_id = fullscreen_id;
+            existing.autostart_item = autostart_item;
+            existing.autostart_id = autostart_id;
+            existing.quit_id = quit_id;
+            existing.profile_items = profile_items;
+            existing.profile_ids = profile_ids;
+            return;
+        }
+
         let icon = build_tray_icon();
         match TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("Hangiee — Desktop Charm")
+            .with_menu(Box::new(menu.clone()))
+            .with_tooltip("Hangiee — Desktop Charms")
             .with_icon(icon)
             .build()
         {
@@ -125,12 +521,19 @@ impl HangieeApp {
                     let _ = proxy.send_event(AppEvent::TrayMenu(event));
                 })));
                 self.tray = Some(TrayState {
-                    _tray: tray,
+                    tray,
+                    _menu: menu,
                     studio_id,
                     pause_item,
                     pause_id,
                     reload_id,
+                    fullscreen_item,
+                    fullscreen_id,
+                    autostart_item,
+                    autostart_id,
                     quit_id,
+                    profile_items,
+                    profile_ids,
                 });
             }
             Err(err) => {
@@ -139,7 +542,45 @@ impl HangieeApp {
         }
     }
 
+    fn workspace_state_for_studio(&self) -> StudioWorkspaceState {
+        let sel = self.selected_charm.min(self.charms.len().saturating_sub(1));
+        let selected_runtime_id = self.charms.get(sel).map(|c| c.runtime_id).unwrap_or(0);
+        StudioWorkspaceState {
+            profiles: self
+                .store
+                .profiles
+                .iter()
+                .map(|p| StudioProfileSummary {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                })
+                .collect(),
+            active_profile_id: self.store.active_profile_id.clone(),
+            charms: self
+                .charms
+                .iter()
+                .map(|c| StudioCharmSummary {
+                    name: c.name.clone(),
+                    monitor_index: c.monitor_index,
+                    anchor_mode: c.physics.anchor_mode(),
+                    sfx_enabled: c.sfx_enabled,
+                })
+                .collect(),
+            selected_charm: sel,
+            selected_runtime_id,
+            monitor_labels: self
+                .monitors
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!("{}: {} ({}x{})", i + 1, m.name, m.size.width, m.size.height))
+                .collect(),
+            fullscreen_auto_hide: self.store.fullscreen_auto_hide,
+            launch_on_startup: is_autostart_enabled(),
+        }
+    }
+
     fn open_studio(&mut self, event_loop: &ActiveEventLoop) {
+        self.refresh_monitors(event_loop);
         if let Some(studio) = &self.studio {
             studio.bring_to_front();
             return;
@@ -148,7 +589,13 @@ impl HangieeApp {
         let wake_cb = Arc::new(move || {
             let _ = proxy.send_event(AppEvent::WakeStudio);
         });
-        match StudioWindow::open(event_loop, &self.appearance, wake_cb) {
+        let idx = self.selected_charm.min(self.charms.len().saturating_sub(1));
+        let app = self
+            .charms
+            .get(idx)
+            .map(|c| c.appearance.clone())
+            .unwrap_or_default();
+        match StudioWindow::open(event_loop, &app, wake_cb) {
             Ok(studio) => {
                 self.studio = Some(studio);
             }
@@ -158,177 +605,621 @@ impl HangieeApp {
         }
     }
 
-    fn sync_overlay_after_studio_edit(&mut self, textures_changed: bool) {
-        if textures_changed && let Some(renderer) = &mut self.renderer {
-            renderer.sync_textures(&self.appearance);
+    fn apply_studio_outcome(&mut self, event_loop: &ActiveEventLoop, outcome: StudioOutcome) {
+        if outcome.should_close {
+            self.studio = None;
+            self.sync_active_profile_and_save();
+            return;
         }
-        self.hit_mask = CharmHitMask::from_appearance(&self.appearance);
-        self.physics.set_link_count(self.appearance.chain_links);
-        self.physics
-            .set_charm_hook_offset(self.appearance.charm_hook_offset());
-        self.needs_initial_draw = true;
-        if let Some(window) = &self.window {
-            window.request_redraw();
+
+        let mut dirty_profile = false;
+        let mut rebuild_overlays = false;
+        let mut refresh_studio_charm = false;
+        let mut rebuild_tray = false;
+        let mut update_tray_checks = false;
+
+        // Handle async picked file targeting its originating `target_charm_id`.
+        if let Some((target_id, import_target, path)) = outcome.picked_file {
+            let max_dim = self
+                .studio
+                .as_ref()
+                .map(|s| s.max_texture_dim())
+                .unwrap_or(4096);
+            match load_png_rgba(&path, max_dim) {
+                Ok(img) => {
+                    let arc = Arc::new(img);
+                    if let Some(charm) = self.charms.iter_mut().find(|c| c.runtime_id == target_id)
+                    {
+                        match import_target {
+                            ImportTarget::CharmPng => {
+                                charm.appearance.anchor_point = suggest_anchor_point(&arc);
+                                charm.appearance.charm_image = arc;
+                                charm.charm_image_path = Some(path.clone());
+                            }
+                            ImportTarget::CustomLinkPng => {
+                                charm.appearance.custom_segment_image = Some(arc);
+                                charm.appearance.chain_style = ChainStyle::CustomSegment;
+                                charm.custom_segment_path = Some(path.clone());
+                            }
+                        }
+                        charm.hit_mask = CharmHitMask::from_appearance(&charm.appearance);
+                        charm
+                            .physics
+                            .set_charm_hook_offset(charm.appearance.charm_hook_offset());
+                        if let Some(overlay) = self.overlays.get_mut(&charm.monitor_index) {
+                            overlay
+                                .renderer
+                                .sync_charm_textures(charm.runtime_id, &charm.appearance);
+                            overlay.needs_draw = true;
+                            overlay.window.request_redraw();
+                        }
+                        dirty_profile = true;
+                        let sel_id = self.charms.get(self.selected_charm).map(|c| c.runtime_id);
+                        if sel_id == Some(target_id) {
+                            refresh_studio_charm = true;
+                        }
+                        if let Some(studio) = &mut self.studio {
+                            studio.set_status(format!(
+                                "Imported PNG: {}",
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("image.png")
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(studio) = &mut self.studio {
+                        studio.set_status(format!("Import failed: {err}"));
+                    }
+                }
+            }
+        }
+
+        // Apply inline slider/drop/reset edits to the targeted charm.
+        let target_id = outcome.imported_target_id.or_else(|| {
+            let sel_idx = self.selected_charm.min(self.charms.len().saturating_sub(1));
+            self.charms.get(sel_idx).map(|c| c.runtime_id)
+        });
+        if let Some(tid) = target_id
+            && let Some(charm) = self.charms.iter_mut().find(|c| c.runtime_id == tid)
+        {
+            if let Some(new_path) = outcome.imported_charm_path {
+                charm.charm_image_path = new_path;
+                dirty_profile = true;
+            }
+            if let Some(new_link_path) = outcome.imported_link_path {
+                charm.custom_segment_path = new_link_path;
+                dirty_profile = true;
+            }
+            if outcome.appearance_changed || outcome.textures_changed {
+                charm.hit_mask = CharmHitMask::from_appearance(&charm.appearance);
+                charm.physics.set_link_count(charm.appearance.chain_links);
+                charm
+                    .physics
+                    .set_charm_hook_offset(charm.appearance.charm_hook_offset());
+                if outcome.textures_changed
+                    && let Some(overlay) = self.overlays.get_mut(&charm.monitor_index)
+                {
+                    overlay
+                        .renderer
+                        .sync_charm_textures(charm.runtime_id, &charm.appearance);
+                }
+                if let Some(overlay) = self.overlays.get_mut(&charm.monitor_index) {
+                    overlay.needs_draw = true;
+                    overlay.window.request_redraw();
+                }
+                dirty_profile = true;
+            }
+        }
+
+        for cmd in outcome.commands {
+            let sel_idx = self.selected_charm.min(self.charms.len().saturating_sub(1));
+            match cmd {
+                StudioCommand::SelectProfile(id) => {
+                    self.sync_active_profile_and_save();
+                    if self.store.select_profile(&id) {
+                        self.selected_charm = 0;
+                        self.load_charms_from_active_profile();
+                        rebuild_overlays = true;
+                        refresh_studio_charm = true;
+                        update_tray_checks = true;
+                        dirty_profile = true;
+                    }
+                }
+                StudioCommand::NewProfile(name) => {
+                    if !name.trim().is_empty() {
+                        self.sync_active_profile_and_save();
+                        self.store.duplicate_active_profile(name);
+                        self.selected_charm = 0;
+                        self.load_charms_from_active_profile();
+                        rebuild_overlays = true;
+                        refresh_studio_charm = true;
+                        rebuild_tray = true;
+                        dirty_profile = true;
+                    }
+                }
+                StudioCommand::DuplicateProfile => {
+                    self.sync_active_profile_and_save();
+                    let next_name = format!("{} Copy", self.store.active_profile().name);
+                    self.store.duplicate_active_profile(next_name);
+                    self.selected_charm = 0;
+                    self.load_charms_from_active_profile();
+                    rebuild_overlays = true;
+                    refresh_studio_charm = true;
+                    rebuild_tray = true;
+                    dirty_profile = true;
+                }
+                StudioCommand::DeleteProfile(id) => {
+                    if self.store.delete_profile(&id) {
+                        self.selected_charm = 0;
+                        self.load_charms_from_active_profile();
+                        rebuild_overlays = true;
+                        refresh_studio_charm = true;
+                        rebuild_tray = true;
+                        dirty_profile = true;
+                    }
+                }
+                StudioCommand::SelectCharm(idx) => {
+                    if idx < self.charms.len() {
+                        self.selected_charm = idx;
+                        refresh_studio_charm = true;
+                    }
+                }
+                StudioCommand::AddCharm => {
+                    let count = self.charms.len() + 1;
+                    let mon_idx = self
+                        .charms
+                        .get(sel_idx)
+                        .map(|c| c.monitor_index)
+                        .unwrap_or(0)
+                        .min(self.monitors.len().saturating_sub(1));
+                    let mon_w = self.monitors[mon_idx].logical_size().x;
+                    let entry = CharmProfileEntry {
+                        id: self.next_charm_entry_id(),
+                        name: format!("Charm {count}"),
+                        monitor_index: mon_idx,
+                        anchor: [
+                            ((mon_w * 0.25) + ((count as f32 * 95.0) % (mon_w * 0.5).max(80.0)))
+                                .clamp(
+                                    ANCHOR_EDGE_MARGIN,
+                                    (mon_w - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN),
+                                ),
+                            0.0,
+                        ],
+                        ..Default::default()
+                    };
+                    let runtime = self.build_charm_runtime(
+                        &entry,
+                        mon_idx,
+                        self.monitors[mon_idx].logical_size(),
+                    );
+                    self.charms.push(runtime);
+                    self.selected_charm = self.charms.len() - 1;
+                    rebuild_overlays = true;
+                    refresh_studio_charm = true;
+                    dirty_profile = true;
+                }
+                StudioCommand::DuplicateCharm => {
+                    if let Some(src) = self.charms.get(sel_idx) {
+                        let mon_idx = src.monitor_index;
+                        let mon_logical = self.monitors[mon_idx].logical_size();
+                        let mut entry = CharmProfileEntry {
+                            id: self.next_charm_entry_id(),
+                            name: format!("{} Copy", src.name),
+                            monitor_index: mon_idx,
+                            anchor_mode: src.physics.anchor_mode(),
+                            anchor: [
+                                (src.physics.anchor().x + 65.0).clamp(
+                                    ANCHOR_EDGE_MARGIN,
+                                    (mon_logical.x - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN),
+                                ),
+                                src.physics.anchor().y,
+                            ],
+                            charm_image_path: src.charm_image_path.clone(),
+                            anchor_point: [
+                                src.appearance.anchor_point.x,
+                                src.appearance.anchor_point.y,
+                            ],
+                            scale: src.appearance.scale,
+                            drop_shadow: src.appearance.drop_shadow,
+                            sheen: src.appearance.sheen,
+                            chain_style: src.appearance.chain_style,
+                            chain_links: src.appearance.chain_links,
+                            chain_thickness: src.appearance.chain_thickness,
+                            chain_color: src.appearance.chain_color,
+                            clasp_style: src.appearance.clasp_style,
+                            custom_segment_path: src.custom_segment_path.clone(),
+                            tint_custom_segment: src.appearance.tint_custom_segment,
+                            sfx_enabled: src.sfx_enabled,
+                        };
+                        if entry.anchor_mode == AnchorMode::PinAnywhere {
+                            entry.anchor[1] =
+                                (entry.anchor[1] + 24.0).min((mon_logical.y - 40.0).max(40.0));
+                        }
+                        let runtime = self.build_charm_runtime(&entry, mon_idx, mon_logical);
+                        self.charms.push(runtime);
+                        self.selected_charm = self.charms.len() - 1;
+                        rebuild_overlays = true;
+                        refresh_studio_charm = true;
+                        dirty_profile = true;
+                    }
+                }
+                StudioCommand::RemoveCharm(idx) => {
+                    if self.charms.len() > 1 && idx < self.charms.len() {
+                        self.charms.remove(idx);
+                        self.selected_charm =
+                            self.selected_charm.min(self.charms.len().saturating_sub(1));
+                        self.sync_audio_usage();
+                        rebuild_overlays = true;
+                        refresh_studio_charm = true;
+                        dirty_profile = true;
+                    }
+                }
+                StudioCommand::RenameSelectedCharm(name) => {
+                    if let Some(c) = self.charms.get_mut(sel_idx) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() && c.name != trimmed {
+                            c.name = trimmed.to_string();
+                            dirty_profile = true;
+                        }
+                    }
+                }
+                StudioCommand::SetSelectedMonitor(new_mon) => {
+                    if new_mon < self.monitors.len()
+                        && let Some(c) = self.charms.get_mut(sel_idx)
+                    {
+                        c.configured_monitor_index = new_mon;
+                        c.monitor_index = new_mon;
+                        let mon_sz = self.monitors[new_mon].logical_size();
+                        c.physics.set_anchor_bounds(
+                            Vec2::new(ANCHOR_EDGE_MARGIN, 0.0),
+                            Vec2::new(
+                                (mon_sz.x - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN),
+                                (mon_sz.y - 40.0).max(40.0),
+                            ),
+                        );
+                        c.physics.reset();
+                        c.configured_anchor = [c.physics.anchor().x, c.physics.anchor().y];
+                        rebuild_overlays = true;
+                        dirty_profile = true;
+                    }
+                }
+                StudioCommand::SetSelectedAnchorMode(mode) => {
+                    if let Some(c) = self.charms.get_mut(sel_idx) {
+                        c.physics.set_anchor_mode(mode);
+                        if let Some(overlay) = self.overlays.get_mut(&c.monitor_index) {
+                            overlay.needs_draw = true;
+                            overlay.window.request_redraw();
+                        }
+                        dirty_profile = true;
+                    }
+                }
+                StudioCommand::SetSelectedSfx(enabled) => {
+                    if let Some(c) = self.charms.get_mut(sel_idx) {
+                        c.sfx_enabled = enabled;
+                        self.sync_audio_usage();
+                        dirty_profile = true;
+                    }
+                }
+                StudioCommand::SetFullscreenAutoHide(enabled) => {
+                    self.store.fullscreen_auto_hide = enabled;
+                    if !enabled {
+                        for overlay in self.overlays.values_mut() {
+                            overlay.fullscreen_hidden = false;
+                        }
+                        self.apply_visibility();
+                    }
+                    update_tray_checks = true;
+                    dirty_profile = true;
+                }
+                StudioCommand::SetLaunchOnStartup(enabled) => {
+                    match set_autostart_enabled(enabled) {
+                        Ok(()) => {
+                            if let Some(studio) = &mut self.studio {
+                                studio.set_status(if enabled {
+                                    "Launch on Startup enabled."
+                                } else {
+                                    "Launch on Startup disabled."
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("autostart toggle failed: {err}");
+                            if let Some(studio) = &mut self.studio {
+                                studio.set_status(format!("Startup toggle failed: {err}"));
+                            }
+                        }
+                    }
+                    update_tray_checks = true;
+                }
+            }
+        }
+
+        if rebuild_overlays {
+            self.reconcile_monitor_overlays(event_loop);
+        }
+        if refresh_studio_charm
+            && let (Some(studio), Some(charm)) =
+                (&mut self.studio, self.charms.get(self.selected_charm))
+        {
+            studio.sync_selected_charm(&charm.appearance);
+        }
+        if rebuild_tray {
+            self.rebuild_tray_menu();
+        } else if update_tray_checks {
+            self.update_tray_checkmarks();
+        }
+        if dirty_profile {
+            self.sync_active_profile_and_save();
         }
     }
 
-    fn process_cursor_sample(&mut self, logical: Vec2) {
+    fn process_cursor_sample_for_monitor(&mut self, mon_idx: usize, logical: Vec2) {
+        let Some(overlay) = self.overlays.get_mut(&mon_idx) else {
+            return;
+        };
         let now = Instant::now();
-        let dt = (now - self.last_cursor_time)
+        let dt = (now - overlay.last_cursor_time)
             .as_secs_f32()
             .max(1.0 / 1000.0);
-        self.last_cursor_time = now;
+        overlay.last_cursor_time = now;
 
-        if self.physics.is_grabbed() {
-            self.physics.move_grab(logical, dt);
-            if let Some(window) = &self.window {
-                self.click_through.set_hittest(window, true);
+        let grabbed_idx = self
+            .charms
+            .iter()
+            .position(|c| c.monitor_index == mon_idx && c.physics.is_grabbed());
+
+        if let Some(idx) = grabbed_idx {
+            self.charms[idx].physics.move_grab(logical, dt);
+            overlay.click_through.set_hittest(&overlay.window, true);
+        } else if !self.paused && !overlay.fullscreen_hidden {
+            let mut any_hit = false;
+            for c in self
+                .charms
+                .iter_mut()
+                .filter(|c| c.monitor_index == mon_idx)
+            {
+                if c.hit_mask.hit_test(logical, &c.physics) {
+                    any_hit = true;
+                }
+                if let Some(prev) = overlay.last_cursor {
+                    c.physics.apply_breeze(logical, logical - prev, dt);
+                }
             }
-        } else if !self.paused {
-            if let Some(window) = &self.window {
-                let hittest = self.hit_mask.hit_test(logical, &self.physics);
-                self.click_through.set_hittest(window, hittest);
-            }
-            if let Some(prev) = self.last_cursor {
-                self.physics.apply_breeze(logical, logical - prev, dt);
-            }
+            overlay.click_through.set_hittest(&overlay.window, any_hit);
         }
-        self.last_cursor = Some(logical);
+        overlay.last_cursor = Some(logical);
     }
 
-    fn update_pointer_from_os(&mut self) {
-        let Some(window) = self.window.as_ref() else {
-            return;
-        };
-        let Some(snapshot) = self.pointer_tracker.query(window) else {
-            return;
-        };
+    fn update_pointers_from_os(&mut self) {
+        let mon_indices: Vec<usize> = self.overlays.keys().copied().collect();
+        let mut save_after_release = false;
 
-        // Never leave a grab stuck if the button was released over another window or monitor.
-        if self.physics.is_grabbed() && !snapshot.left_button_down {
-            self.physics.end_grab();
-            self.needs_initial_draw = true;
+        for mon_idx in mon_indices {
+            let (hidden, snapshot) = {
+                let Some(overlay) = self.overlays.get(&mon_idx) else {
+                    continue;
+                };
+                if overlay.fullscreen_hidden {
+                    continue;
+                }
+                (
+                    overlay.fullscreen_hidden,
+                    self.pointer_tracker.query(&overlay.window),
+                )
+            };
+            let _ = hidden;
+            let Some(snapshot) = snapshot else {
+                continue;
+            };
+
+            let mut released_any = false;
+            for c in self
+                .charms
+                .iter_mut()
+                .filter(|c| c.monitor_index == mon_idx)
+            {
+                if c.physics.is_grabbed() && !snapshot.primary_button_down {
+                    c.physics.end_grab();
+                    released_any = true;
+                }
+            }
+            if released_any {
+                save_after_release = true;
+                if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                    overlay.needs_draw = true;
+                }
+            }
+
+            let skip = self
+                .overlays
+                .get(&mon_idx)
+                .is_some_and(|o| o.cursor_updated_this_frame);
+            if !skip {
+                self.process_cursor_sample_for_monitor(mon_idx, snapshot.pos);
+            }
         }
 
-        // Skip duplicate cursor update if CursorMoved already processed this frame's sample.
-        if self.cursor_updated_this_frame {
-            return;
+        if save_after_release {
+            self.sync_active_profile_and_save();
         }
-
-        self.process_cursor_sample(snapshot.pos);
     }
 
-    fn handle_viewport_change(&mut self, width: u32, height: u32, scale: f32) {
-        if width == 0 || height == 0 {
-            return;
+    fn apply_visibility(&mut self) {
+        for (&mon_idx, overlay) in &mut self.overlays {
+            let visible = !self.paused && !overlay.fullscreen_hidden;
+            overlay.window.set_visible(visible);
+            if !visible {
+                overlay.click_through.set_hittest(&overlay.window, false);
+                overlay.last_cursor = None;
+            } else {
+                // Re-apply overlay window flags (e.g. X11 _NET_WM_STATE after unmap/remap).
+                configure_overlay_window(&overlay.window);
+                overlay.needs_draw = true;
+                overlay.window.request_redraw();
+                for c in self
+                    .charms
+                    .iter_mut()
+                    .filter(|c| c.monitor_index == mon_idx)
+                {
+                    c.physics.wake();
+                }
+            }
         }
-        if let Some(renderer) = &mut self.renderer {
-            renderer.resize(width, height, scale);
-        }
-        self.update_anchor_bounds(width, scale);
-        self.needs_initial_draw = true;
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
+        self.last_tick = Instant::now();
     }
 
-    fn update_anchor_bounds(&mut self, width: u32, scale: f32) {
-        let logical_w = width as f32 / scale.max(0.5);
-        let max_x = (logical_w - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN);
-        self.physics.set_anchor_x_bounds(ANCHOR_EDGE_MARGIN, max_x);
+    fn step_all_physics_and_sfx(&mut self, dt: f32) -> Vec<usize> {
+        let now = Instant::now();
+        let mut active_monitors = Vec::new();
+        let mut any_awake = false;
+
+        for c in &mut self.charms {
+            let grabbed_now = c.physics.is_grabbed();
+            let active = c.physics.step(dt);
+            if active || grabbed_now {
+                any_awake = true;
+            }
+
+            let speed = c.physics.hook_speed();
+            let just_released = c.was_grabbed && !grabbed_now;
+            c.was_grabbed = grabbed_now;
+
+            if c.sfx_enabled
+                && !grabbed_now
+                && ((just_released && speed > 280.0) || speed > 580.0)
+                && now.duration_since(c.last_clink) >= SFX_COOLDOWN
+            {
+                self.audio.play_clink((speed / 1100.0).clamp(0.25, 1.0));
+                c.last_clink = now;
+            }
+
+            if active && !active_monitors.contains(&c.monitor_index) {
+                active_monitors.push(c.monitor_index);
+            }
+        }
+
+        // Skip O(N^2) collision checks during Idle Sleep when all charms are settled.
+        if !any_awake {
+            return active_monitors;
+        }
+
+        let count = self.charms.len();
+        for i in 0..count {
+            for j in (i + 1)..count {
+                if self.charms[i].monitor_index != self.charms[j].monitor_index {
+                    continue;
+                }
+                let ci = self.charms[i].physics.charm_center();
+                let cj = self.charms[j].physics.charm_center();
+                let ri = self.charms[i].appearance.charm_display_size().max_element() * 0.42;
+                let rj = self.charms[j].appearance.charm_display_size().max_element() * 0.42;
+                let min_dist = ri + rj;
+                let delta = cj - ci;
+                let dist = delta.length();
+                if dist < min_dist {
+                    let normal = if dist > 1e-3 { delta / dist } else { Vec2::X };
+                    let vi = self.charms[i].physics.hook_velocity();
+                    let vj = self.charms[j].physics.hook_velocity();
+                    let approach_speed = (vi - vj).dot(normal);
+
+                    if approach_speed > 0.0 || dist < min_dist * 0.8 {
+                        let push_mag = (min_dist - dist) * 4.5 + approach_speed.max(0.0) * 0.18;
+                        let push = normal * push_mag;
+                        self.charms[i].physics.apply_impulse(-push);
+                        self.charms[j].physics.apply_impulse(push);
+
+                        let sfx_ok = (self.charms[i].sfx_enabled || self.charms[j].sfx_enabled)
+                            && now.duration_since(self.charms[i].last_clink) >= SFX_COOLDOWN
+                            && now.duration_since(self.charms[j].last_clink) >= SFX_COOLDOWN;
+                        if sfx_ok && approach_speed > 120.0 {
+                            self.audio
+                                .play_clink((approach_speed / 600.0).clamp(0.2, 0.9));
+                            self.charms[i].last_clink = now;
+                            self.charms[j].last_clink = now;
+                        }
+                        let mon = self.charms[i].monitor_index;
+                        if !active_monitors.contains(&mon) {
+                            active_monitors.push(mon);
+                        }
+                    }
+                }
+            }
+        }
+
+        active_monitors
     }
 
     fn handle_tray_menu(&mut self, event: MenuEvent, event_loop: &ActiveEventLoop) {
         let Some(tray) = &self.tray else {
             return;
         };
+
+        if let Some(profile_id) = tray.profile_ids.get(&event.id).cloned() {
+            let outcome = StudioOutcome {
+                commands: vec![StudioCommand::SelectProfile(profile_id)],
+                ..Default::default()
+            };
+            self.apply_studio_outcome(event_loop, outcome);
+            return;
+        }
+
         if event.id == tray.quit_id {
+            self.sync_active_profile_and_save();
             self.studio = None;
             event_loop.exit();
         } else if event.id == tray.studio_id {
             self.open_studio(event_loop);
         } else if event.id == tray.pause_id {
             self.paused = !self.paused;
-            tray.pause_item
-                .set_text(if self.paused { "Resume" } else { "Pause" });
-            self.last_cursor = None;
-            self.last_cursor_time = Instant::now();
-            if self.physics.is_grabbed() {
-                self.physics.end_grab();
-            }
-            if let Some(window) = &self.window {
-                window.set_visible(!self.paused);
-                if self.paused {
-                    self.click_through.set_hittest(window, false);
-                } else {
-                    self.physics.wake();
-                    self.last_tick = Instant::now();
-                    self.needs_initial_draw = true;
-                    window.request_redraw();
+            for c in &mut self.charms {
+                if c.physics.is_grabbed() {
+                    c.physics.end_grab();
                 }
             }
+            self.update_tray_checkmarks();
+            self.apply_visibility();
         } else if event.id == tray.reload_id {
+            self.refresh_monitors(event_loop);
             self.paused = false;
-            tray.pause_item.set_text("Pause");
-            self.last_cursor = None;
-            self.last_cursor_time = Instant::now();
-            self.physics.reset();
-            self.last_tick = Instant::now();
-            self.needs_initial_draw = true;
-            if let Some(window) = &self.window {
-                window.set_visible(true);
-                window.request_redraw();
+            for overlay in self.overlays.values_mut() {
+                overlay.fullscreen_hidden = false;
             }
+            for c in &mut self.charms {
+                c.physics.reset();
+            }
+            self.reconcile_monitor_overlays(event_loop);
+            self.update_tray_checkmarks();
+            self.apply_visibility();
+        } else if event.id == tray.fullscreen_id {
+            let next = !self.store.fullscreen_auto_hide;
+            let outcome = StudioOutcome {
+                commands: vec![StudioCommand::SetFullscreenAutoHide(next)],
+                ..Default::default()
+            };
+            self.apply_studio_outcome(event_loop, outcome);
+        } else if event.id == tray.autostart_id {
+            let next = !is_autostart_enabled();
+            let outcome = StudioOutcome {
+                commands: vec![StudioCommand::SetLaunchOnStartup(next)],
+                ..Default::default()
+            };
+            self.apply_studio_outcome(event_loop, outcome);
         }
     }
 }
 
 impl ApplicationHandler<AppEvent> for HangieeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.init_tray();
-        if self.window.is_some() {
-            return;
+        if self.monitors.is_empty() {
+            self.refresh_monitors(event_loop);
+            self.load_charms_from_active_profile();
+            self.reconcile_monitor_overlays(event_loop);
         }
-
-        let monitor = event_loop
-            .primary_monitor()
-            .or_else(|| event_loop.available_monitors().next());
-        let (pos, size, scale) = match monitor {
-            Some(m) => (m.position(), m.size(), m.scale_factor()),
-            None => (
-                PhysicalPosition::new(0, 0),
-                PhysicalSize::new(1280, 720),
-                1.0,
-            ),
-        };
-
-        let logical_w = size.width as f32 / scale as f32;
-        self.update_anchor_bounds(size.width, scale as f32);
-        self.physics.set_anchor(Vec2::new(logical_w * 0.5, 0.0));
-        self.physics.reset();
-
-        let attrs = overlay_window_attributes("Hangiee", pos, size);
-        let window = Arc::new(
-            event_loop
-                .create_window(attrs)
-                .expect("failed to create overlay window"),
-        );
-        configure_overlay_window(&window);
-        self.click_through.set_hittest(&window, false);
-
-        match CharmRenderer::new(window.clone(), &self.appearance) {
-            Ok(renderer) => {
-                self.renderer = Some(renderer);
-            }
-            Err(err) => {
-                log::error!("failed to initialize GPU renderer: {err}");
-                event_loop.exit();
-                return;
-            }
+        if self.tray.is_none() {
+            self.rebuild_tray_menu();
         }
-
-        window.request_redraw();
-        self.window = Some(window);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -353,57 +1244,121 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
             .as_ref()
             .is_some_and(|s| s.window_id() == window_id)
         {
+            let ws = self.workspace_state_for_studio();
+            let sel = self.selected_charm.min(self.charms.len().saturating_sub(1));
+            let mut fallback = CharmAppearance::default();
+            let app_ref = self
+                .charms
+                .get_mut(sel)
+                .map(|c| &mut c.appearance)
+                .unwrap_or(&mut fallback);
             let outcome = self
                 .studio
                 .as_mut()
                 .expect("studio verified present")
-                .handle_event(&event, &mut self.appearance);
-            if outcome.appearance_changed || outcome.textures_changed {
-                self.sync_overlay_after_studio_edit(outcome.textures_changed);
-            }
-            if outcome.should_close {
-                // Unload egui and GPU resources completely when the Studio window closes.
-                self.studio = None;
-            }
+                .handle_event(&event, app_ref, &ws);
+            self.apply_studio_outcome(event_loop, outcome);
             return;
         }
 
-        if !self.window.as_ref().is_some_and(|w| w.id() == window_id) {
+        let Some(mon_idx) = self
+            .overlays
+            .iter()
+            .find(|(_, o)| o.window.id() == window_id)
+            .map(|(idx, _)| *idx)
+        else {
             return;
-        }
+        };
 
         match event {
             WindowEvent::CloseRequested => {
+                self.sync_active_profile_and_save();
                 self.studio = None;
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
-                if let Some(scale) = self.window.as_ref().map(|w| w.scale_factor() as f32) {
-                    self.handle_viewport_change(new_size.width, new_size.height, scale);
+                if new_size.width == 0 || new_size.height == 0 {
+                    return;
+                }
+                if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                    let scale = overlay.window.scale_factor() as f32;
+                    overlay
+                        .renderer
+                        .resize(new_size.width, new_size.height, scale);
+                    overlay.needs_draw = true;
+                    overlay.window.request_redraw();
+
+                    if let Some(mon) = self.monitors.get_mut(mon_idx) {
+                        mon.size = new_size;
+                        mon.scale_factor = scale;
+                    }
+                    let logical = Vec2::new(
+                        new_size.width as f32 / scale.max(0.5),
+                        new_size.height as f32 / scale.max(0.5),
+                    );
+                    for c in self
+                        .charms
+                        .iter_mut()
+                        .filter(|c| c.monitor_index == mon_idx)
+                    {
+                        c.physics.set_anchor_bounds(
+                            Vec2::new(ANCHOR_EDGE_MARGIN, 0.0),
+                            Vec2::new(
+                                (logical.x - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN),
+                                (logical.y - 40.0).max(40.0),
+                            ),
+                        );
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(size) = self.window.as_ref().map(|w| w.inner_size()) {
-                    self.handle_viewport_change(size.width, size.height, scale_factor as f32);
+                if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                    let size = overlay.window.inner_size();
+                    if size.width > 0 && size.height > 0 {
+                        let scale = scale_factor as f32;
+                        overlay.renderer.resize(size.width, size.height, scale);
+                        overlay.needs_draw = true;
+                        overlay.window.request_redraw();
+                        if let Some(mon) = self.monitors.get_mut(mon_idx) {
+                            mon.size = size;
+                            mon.scale_factor = scale;
+                        }
+                    }
                 }
             }
-            WindowEvent::Focused(false) if self.physics.is_grabbed() => {
-                if let Some(window) = &self.window
+            WindowEvent::Focused(false) => {
+                let mut released = false;
+                if let Some(overlay) = self.overlays.get(&mon_idx)
                     && self
                         .pointer_tracker
-                        .query(window)
-                        .is_some_and(|s| !s.left_button_down)
+                        .query(&overlay.window)
+                        .is_some_and(|s| !s.primary_button_down)
                 {
-                    self.physics.end_grab();
-                    window.request_redraw();
+                    for c in self
+                        .charms
+                        .iter_mut()
+                        .filter(|c| c.monitor_index == mon_idx)
+                    {
+                        if c.physics.is_grabbed() {
+                            c.physics.end_grab();
+                            released = true;
+                        }
+                    }
+                }
+                if released {
+                    self.sync_active_profile_and_save();
+                    if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                        overlay.needs_draw = true;
+                        overlay.window.request_redraw();
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(window) = &self.window {
-                    let scale = window.scale_factor() as f32;
+                if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                    let scale = overlay.window.scale_factor() as f32;
                     let logical = Vec2::new(position.x as f32 / scale, position.y as f32 / scale);
-                    self.cursor_updated_this_frame = true;
-                    self.process_cursor_sample(logical);
+                    overlay.cursor_updated_this_frame = true;
+                    self.process_cursor_sample_for_monitor(mon_idx, logical);
                 }
             }
             WindowEvent::MouseInput {
@@ -411,15 +1366,27 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                 button: MouseButton::Right,
                 ..
             } if !self.paused => {
-                let cursor = self.last_cursor.or_else(|| {
-                    self.window
-                        .as_ref()
-                        .and_then(|w| self.pointer_tracker.query(w).map(|s| s.pos))
+                let is_hidden = self
+                    .overlays
+                    .get(&mon_idx)
+                    .is_some_and(|o| o.fullscreen_hidden);
+                if is_hidden {
+                    return;
+                }
+                let cursor = self.overlays.get(&mon_idx).and_then(|o| {
+                    o.last_cursor
+                        .or_else(|| self.pointer_tracker.query(&o.window).map(|s| s.pos))
                 });
                 if let Some(pos) = cursor
-                    && self.hit_mask.hit_test(pos, &self.physics)
+                    && let Some((idx, _)) = self.charms.iter().enumerate().rev().find(|(_, c)| {
+                        c.monitor_index == mon_idx && c.hit_mask.hit_test(pos, &c.physics)
+                    })
                 {
+                    self.selected_charm = idx;
                     self.open_studio(event_loop);
+                    if let (Some(studio), Some(charm)) = (&mut self.studio, self.charms.get(idx)) {
+                        studio.sync_selected_charm(&charm.appearance);
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -428,29 +1395,60 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                 ..
             } => match state {
                 ElementState::Pressed if !self.paused => {
-                    let cursor = self.last_cursor.or_else(|| {
-                        self.window
-                            .as_ref()
-                            .and_then(|w| self.pointer_tracker.query(w).map(|s| s.pos))
+                    let is_hidden = self
+                        .overlays
+                        .get(&mon_idx)
+                        .is_some_and(|o| o.fullscreen_hidden);
+                    if is_hidden {
+                        return;
+                    }
+                    let cursor = self.overlays.get(&mon_idx).and_then(|o| {
+                        o.last_cursor
+                            .or_else(|| self.pointer_tracker.query(&o.window).map(|s| s.pos))
                     });
-                    if let Some(pos) = cursor {
-                        if self.hit_mask.hit_test_anchor(pos, &self.physics) {
-                            self.physics.begin_grab(pos, GrabTarget::Anchor);
-                        } else if self.hit_mask.hit_test(pos, &self.physics) {
-                            self.physics.begin_grab(pos, GrabTarget::Charm);
-                        }
-                        if let Some(window) = &self.window
-                            && self.physics.is_grabbed()
+                    if let Some(pos) = cursor
+                        && let Some((idx, _)) =
+                            self.charms.iter().enumerate().rev().find(|(_, c)| {
+                                c.monitor_index == mon_idx && c.hit_mask.hit_test(pos, &c.physics)
+                            })
+                    {
+                        let changed_selection = self.selected_charm != idx;
+                        self.selected_charm = idx;
+                        let target = if self.charms[idx]
+                            .hit_mask
+                            .hit_test_anchor(pos, &self.charms[idx].physics)
                         {
-                            self.click_through.set_hittest(window, true);
-                            window.request_redraw();
+                            GrabTarget::Anchor
+                        } else {
+                            GrabTarget::Charm
+                        };
+                        self.charms[idx].physics.begin_grab(pos, target);
+                        if changed_selection && let Some(studio) = &mut self.studio {
+                            studio.sync_selected_charm(&self.charms[idx].appearance);
+                        }
+                        if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                            overlay.click_through.set_hittest(&overlay.window, true);
+                            overlay.window.request_redraw();
                         }
                     }
                 }
-                ElementState::Released if self.physics.is_grabbed() => {
-                    self.physics.end_grab();
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
+                ElementState::Released => {
+                    let mut released = false;
+                    for c in self
+                        .charms
+                        .iter_mut()
+                        .filter(|c| c.monitor_index == mon_idx)
+                    {
+                        if c.physics.is_grabbed() {
+                            c.physics.end_grab();
+                            released = true;
+                        }
+                    }
+                    if released {
+                        self.sync_active_profile_and_save();
+                        if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                            overlay.window.request_redraw();
+                        }
                     }
                 }
                 _ => {}
@@ -459,10 +1457,23 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                 if self.paused {
                     return;
                 }
-                if let Some(renderer) = &mut self.renderer
-                    && renderer.render(&self.physics, &self.appearance)
+                let is_hidden = self
+                    .overlays
+                    .get(&mon_idx)
+                    .is_some_and(|o| o.fullscreen_hidden);
+                if is_hidden {
+                    return;
+                }
+                let items: Vec<(u64, &CharmPhysics, &CharmAppearance)> = self
+                    .charms
+                    .iter()
+                    .filter(|c| c.monitor_index == mon_idx)
+                    .map(|c| (c.runtime_id, &c.physics, &c.appearance))
+                    .collect();
+                if let Some(overlay) = self.overlays.get_mut(&mon_idx)
+                    && overlay.renderer.render_many(&items)
                 {
-                    self.needs_initial_draw = false;
+                    overlay.needs_draw = false;
                 }
             }
             _ => {}
@@ -470,42 +1481,97 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let mut studio_outcome = charm_studio::StudioOutcome::default();
+        let mut studio_outcome = StudioOutcome::default();
         if let Some(studio) = &mut self.studio {
-            studio_outcome = studio.poll_background(&mut self.appearance);
+            studio_outcome = studio.poll_background();
         }
-        if studio_outcome.appearance_changed || studio_outcome.textures_changed {
-            self.sync_overlay_after_studio_edit(studio_outcome.textures_changed);
+        if studio_outcome.picked_file.is_some()
+            || studio_outcome.appearance_changed
+            || studio_outcome.textures_changed
+            || studio_outcome.should_close
+            || !studio_outcome.commands.is_empty()
+        {
+            self.apply_studio_outcome(event_loop, studio_outcome);
         }
         let studio_deadline = self.studio.as_ref().and_then(|s| s.next_repaint_deadline());
 
-        if self.paused {
-            self.cursor_updated_this_frame = false;
-            match studio_deadline {
-                Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-                None => event_loop.set_control_flow(ControlFlow::Wait),
+        let now = Instant::now();
+        if !self.paused
+            && self.store.fullscreen_auto_hide
+            && now.duration_since(self.last_fullscreen_check) >= FULLSCREEN_POLL_INTERVAL
+        {
+            self.last_fullscreen_check = now;
+            let mut ignored: Vec<&Window> = self.overlays.values().map(|o| &*o.window).collect();
+            if let Some(studio) = &self.studio {
+                ignored.push(studio.window());
             }
+            let mon_indices: Vec<usize> = self.overlays.keys().copied().collect();
+            let mut fs_states = Vec::with_capacity(mon_indices.len());
+            for mon_idx in mon_indices {
+                if let Some(mon) = self.monitors.get(mon_idx) {
+                    let fs = self
+                        .pointer_tracker
+                        .is_monitor_fullscreen(mon.rect(), &ignored);
+                    fs_states.push((mon_idx, fs));
+                }
+            }
+            drop(ignored);
+
+            let mut vis_changed = false;
+            for (mon_idx, fs) in fs_states {
+                if let Some(overlay) = self.overlays.get_mut(&mon_idx)
+                    && overlay.fullscreen_hidden != fs
+                {
+                    overlay.fullscreen_hidden = fs;
+                    vis_changed = true;
+                }
+            }
+            if vis_changed {
+                self.apply_visibility();
+            }
+        }
+
+        let all_hidden = self.paused
+            || (!self.overlays.is_empty() && self.overlays.values().all(|o| o.fullscreen_hidden));
+        if all_hidden {
+            for overlay in self.overlays.values_mut() {
+                overlay.cursor_updated_this_frame = false;
+            }
+            let next_wake = match (self.paused, studio_deadline) {
+                (true, Some(sd)) => ControlFlow::WaitUntil(sd),
+                (true, None) => ControlFlow::Wait,
+                (false, Some(sd)) => ControlFlow::WaitUntil(sd.min(now + FULLSCREEN_POLL_INTERVAL)),
+                (false, None) => ControlFlow::WaitUntil(now + FULLSCREEN_POLL_INTERVAL),
+            };
+            event_loop.set_control_flow(next_wake);
             return;
         }
 
-        self.update_pointer_from_os();
-        self.cursor_updated_this_frame = false;
+        self.update_pointers_from_os();
+        for overlay in self.overlays.values_mut() {
+            overlay.cursor_updated_this_frame = false;
+        }
 
-        let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f32();
         self.last_tick = now;
 
-        let active = self.physics.step(dt);
-        let overlay_deadline = if active || self.needs_initial_draw {
-            if let Some(window) = &self.window {
-                window.request_redraw();
+        let active_monitors = self.step_all_physics_and_sfx(dt);
+        let mut any_active = false;
+        for (&mon_idx, overlay) in &mut self.overlays {
+            if overlay.fullscreen_hidden {
+                continue;
             }
+            if active_monitors.contains(&mon_idx) || overlay.needs_draw {
+                overlay.window.request_redraw();
+                any_active = true;
+            }
+        }
+
+        let overlay_deadline = if any_active {
             now + ACTIVE_FRAME_INTERVAL
         } else {
-            // Idle Sleep: 0 FPS GPU rendering; only lightly poll global cursor for hover/breeze wakeups.
             now + IDLE_HOVER_POLL_INTERVAL
         };
-
         let next_wake = match studio_deadline {
             Some(sd) => sd.min(overlay_deadline),
             None => overlay_deadline,

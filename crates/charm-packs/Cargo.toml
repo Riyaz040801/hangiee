@@ -1,0 +1,13 @@
+[package]
+name = "charm-packs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+charm-physics = { path = "../charm-physics" }
+charm-render = { path = "../charm-render" }
+directories.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true

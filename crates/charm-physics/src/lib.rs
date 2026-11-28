@@ -1,14 +1,39 @@
 //! Fixed-timestep Verlet chain and rigid charm tilt physics for Hangiee.
 
 use glam::Vec2;
+use serde::{Deserialize, Serialize};
+
+/// How the charm's top anchor point is constrained on its monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AnchorMode {
+    /// Slides horizontally along the top edge (`y` stays pinned to `min_y`).
+    #[default]
+    TopEdge,
+    /// Freely pinned anywhere inside the monitor bounds (`x` and `y` both draggable).
+    PinAnywhere,
+}
+
+impl AnchorMode {
+    /// Human-readable label for UI controls.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopEdge => "Top Edge",
+            Self::PinAnywhere => "Pin Anywhere",
+        }
+    }
+}
 
 /// Configuration parameters for a hanging charm chain simulation.
 #[derive(Debug, Clone)]
 pub struct PhysicsConfig {
-    /// World-space anchor position in logical pixels (typically along the top screen edge).
+    /// World-space anchor position in logical pixels.
     pub anchor: Vec2,
+    /// Constraint mode (`TopEdge` vs `PinAnywhere`).
+    pub anchor_mode: AnchorMode,
     /// Optional inclusive horizontal bounds `(min_x, max_x)` for dragging the top anchor.
     pub anchor_x_bounds: Option<(f32, f32)>,
+    /// Optional inclusive vertical bounds `(min_y, max_y)` for dragging in `PinAnywhere` mode.
+    pub anchor_y_bounds: Option<(f32, f32)>,
     /// Number of chain segments (there are `link_count + 1` nodes).
     pub link_count: usize,
     /// Rest length of each chain segment in logical pixels.
@@ -41,7 +66,9 @@ impl Default for PhysicsConfig {
     fn default() -> Self {
         Self {
             anchor: Vec2::new(400.0, 0.0),
+            anchor_mode: AnchorMode::TopEdge,
             anchor_x_bounds: None,
+            anchor_y_bounds: None,
             link_count: 8,
             link_length: 14.0,
             gravity: 1900.0,
@@ -64,7 +91,7 @@ impl Default for PhysicsConfig {
 pub enum GrabTarget {
     /// Dragging the charm body / bottom of the chain (releases with fling velocity).
     Charm,
-    /// Sliding the top clasp along the top screen edge.
+    /// Sliding the top clasp along the top screen edge or anywhere in `PinAnywhere` mode.
     Anchor,
 }
 
@@ -93,12 +120,17 @@ pub struct CharmPhysics {
 impl CharmPhysics {
     /// Creates a new simulation initialized at rest hanging vertically below `config.anchor`.
     pub fn new(mut config: PhysicsConfig) -> Self {
-        config.link_count = config.link_count.max(1);
-        config.link_length = config.link_length.max(1.0);
+        config.link_count = config.link_count.clamp(1, 48);
+        config.link_length = config.link_length.clamp(2.0, 64.0);
         config.charm_mass = config.charm_mass.max(0.1);
         config.fixed_dt = config.fixed_dt.clamp(1.0 / 240.0, 1.0 / 30.0);
-        config.constraint_iterations = config.constraint_iterations.max(1);
-        config.anchor.x = clamp_anchor_x(config.anchor.x, config.anchor_x_bounds);
+        config.constraint_iterations = config.constraint_iterations.clamp(1, 32);
+        config.anchor = clamp_anchor_pos(
+            config.anchor,
+            config.anchor_mode,
+            config.anchor_x_bounds,
+            config.anchor_y_bounds,
+        );
 
         let node_count = config.link_count + 1;
         let mut nodes = Vec::with_capacity(node_count);
@@ -134,6 +166,11 @@ impl CharmPhysics {
         self.nodes[0]
     }
 
+    /// Returns the active anchor mode.
+    pub fn anchor_mode(&self) -> AnchorMode {
+        self.config.anchor_mode
+    }
+
     /// Returns the world position of the bottom keyring/hook node.
     pub fn hook_pos(&self) -> Vec2 {
         *self
@@ -145,6 +182,17 @@ impl CharmPhysics {
     /// Returns the charm tilt angle in radians (`0.0` = hanging straight down).
     pub fn angle(&self) -> f32 {
         self.angle
+    }
+
+    /// Returns the current instantaneous velocity of the hook node in logical px/s.
+    pub fn hook_velocity(&self) -> Vec2 {
+        let last = self.nodes.len() - 1;
+        (self.nodes[last] - self.prev_nodes[last]) / self.config.fixed_dt
+    }
+
+    /// Returns the current instantaneous speed of the hook node in logical px/s.
+    pub fn hook_speed(&self) -> f32 {
+        self.hook_velocity().length()
     }
 
     /// Returns the world-space center of the charm body in logical pixels.
@@ -188,8 +236,54 @@ impl CharmPhysics {
         let lo = min_x.min(max_x);
         let hi = min_x.max(max_x);
         self.config.anchor_x_bounds = Some((lo, hi));
-        let clamped = Vec2::new(self.config.anchor.x.clamp(lo, hi), self.config.anchor.y);
+        let clamped = clamp_anchor_pos(
+            self.config.anchor,
+            self.config.anchor_mode,
+            self.config.anchor_x_bounds,
+            self.config.anchor_y_bounds,
+        );
         self.set_anchor(clamped);
+    }
+
+    /// Configures both horizontal and vertical drag bounds `(min, max)` for the anchor.
+    pub fn set_anchor_bounds(&mut self, min: Vec2, max: Vec2) {
+        self.config.anchor_x_bounds = Some((min.x.min(max.x), min.x.max(max.x)));
+        self.config.anchor_y_bounds = Some((min.y.min(max.y), min.y.max(max.y)));
+        let clamped = clamp_anchor_pos(
+            self.config.anchor,
+            self.config.anchor_mode,
+            self.config.anchor_x_bounds,
+            self.config.anchor_y_bounds,
+        );
+        self.set_anchor(clamped);
+    }
+
+    /// Switches between `AnchorMode::TopEdge` and `AnchorMode::PinAnywhere`.
+    pub fn set_anchor_mode(&mut self, mode: AnchorMode) {
+        if self.config.anchor_mode == mode {
+            return;
+        }
+        let prev_anchor = self.config.anchor;
+        self.config.anchor_mode = mode;
+        let clamped = clamp_anchor_pos(
+            prev_anchor,
+            mode,
+            self.config.anchor_x_bounds,
+            self.config.anchor_y_bounds,
+        );
+        if (clamped - prev_anchor).length() > 16.0 {
+            // Large snap (e.g., PinAnywhere -> TopEdge): translate all nodes uniformly
+            // so the chain does not whip violently.
+            let delta = clamped - prev_anchor;
+            self.config.anchor = clamped;
+            for (node, prev) in self.nodes.iter_mut().zip(self.prev_nodes.iter_mut()) {
+                *node += delta;
+                *prev += delta;
+            }
+            self.wake();
+        } else {
+            self.set_anchor(clamped);
+        }
     }
 
     /// Updates the local offset from charm center to its keyring/hook point and wakes physics.
@@ -235,15 +329,20 @@ impl CharmPhysics {
     }
 
     /// Moves the top anchor point and wakes the simulation without injecting a velocity spike.
-    pub fn set_anchor(&mut self, mut anchor: Vec2) {
-        anchor.x = clamp_anchor_x(anchor.x, self.config.anchor_x_bounds);
-        if (self.config.anchor - anchor).length_squared() < 1e-4 {
+    pub fn set_anchor(&mut self, anchor: Vec2) {
+        let clamped = clamp_anchor_pos(
+            anchor,
+            self.config.anchor_mode,
+            self.config.anchor_x_bounds,
+            self.config.anchor_y_bounds,
+        );
+        if (self.config.anchor - clamped).length_squared() < 1e-4 {
             return;
         }
-        let delta = anchor - self.config.anchor;
-        self.config.anchor = anchor;
-        self.nodes[0] = anchor;
-        self.prev_nodes[0] = anchor;
+        let delta = clamped - self.config.anchor;
+        self.config.anchor = clamped;
+        self.nodes[0] = clamped;
+        self.prev_nodes[0] = clamped;
         // Translate both current and previous positions equally to avoid artificial impulse spikes.
         for (node, prev) in self
             .nodes
@@ -279,7 +378,6 @@ impl CharmPhysics {
         };
         let dt = dt.clamp(1.0 / 1000.0, 0.1);
         let inst_vel = ((pointer - grab.pointer) / dt).clamp_length_max(2800.0);
-        // Time-constant exponential smoothing (tau = 25 ms) invariant across mouse polling rates.
         let alpha = 1.0 - (-dt / 0.025).exp();
         grab.smoothed_vel = grab.smoothed_vel.lerp(inst_vel, alpha);
         grab.pointer = pointer;
@@ -295,13 +393,28 @@ impl CharmPhysics {
             let fling_vel = grab.smoothed_vel.clamp_length_max(2200.0);
             let step_disp = fling_vel * self.config.fixed_dt;
             let len = self.nodes.len();
-            // Distribute fling impulse mostly to the bottom nodes for a natural whip.
             for i in 1..len {
                 let weight = (i as f32 / (len - 1) as f32).powf(1.5);
                 self.prev_nodes[i] = self.nodes[i] - step_disp * weight;
             }
             self.angular_vel = (self.angular_vel - fling_vel.x * 0.008).clamp(-12.0, 12.0);
         }
+        self.wake();
+    }
+
+    /// Applies an external impulse (e.g. charm-to-charm collision bounce) to the lower chain.
+    pub fn apply_impulse(&mut self, vel: Vec2) {
+        if self.grab.is_some() {
+            return;
+        }
+        let clamped = vel.clamp_length_max(900.0);
+        let step_disp = clamped * self.config.fixed_dt;
+        let len = self.nodes.len();
+        for (i, prev) in self.prev_nodes.iter_mut().enumerate().skip(1) {
+            let weight = i as f32 / (len - 1) as f32;
+            *prev -= step_disp * weight;
+        }
+        self.angular_vel = (self.angular_vel - clamped.x * 0.004).clamp(-8.0, 8.0);
         self.wake();
     }
 
@@ -351,7 +464,6 @@ impl CharmPhysics {
             return true;
         }
 
-        // Clamp large frame gaps (e.g. debugger pause or system sleep) to prevent explosions.
         let clamped_dt = frame_dt.clamp(0.0, 0.05);
         self.accumulator += clamped_dt;
 
@@ -379,9 +491,12 @@ impl CharmPhysics {
         if let Some(grab) = &self.grab
             && grab.target == GrabTarget::Anchor
         {
-            self.config.anchor.x = clamp_anchor_x(
-                grab.pointer.x + grab.grab_offset.x,
+            let desired = grab.pointer + grab.grab_offset;
+            self.config.anchor = clamp_anchor_pos(
+                desired,
+                self.config.anchor_mode,
                 self.config.anchor_x_bounds,
+                self.config.anchor_y_bounds,
             );
         }
 
@@ -417,7 +532,6 @@ impl CharmPhysics {
                 if dist > 1e-5 {
                     let diff = (dist - rest_len) / dist;
                     if i == 0 {
-                        // Top anchor is infinitely heavy / pinned.
                         self.nodes[i + 1] -= delta * diff;
                     } else {
                         let half = delta * (0.5 * diff);
@@ -433,7 +547,6 @@ impl CharmPhysics {
         // 5. Rigid charm angular tilt coupled to the bottom chain segment tangent.
         let last = node_count - 1;
         let tangent = self.nodes[last] - self.nodes[last - 1];
-        // Screen space (+x right, +y down): swinging right => negative screen rotation.
         let target_angle = -tangent.x.atan2(tangent.y.max(1.0));
         let max_rad = self.config.max_swing_deg.to_radians();
         let target_angle = target_angle.clamp(-max_rad, max_rad);
@@ -464,7 +577,6 @@ impl CharmPhysics {
         {
             self.settle_timer += elapsed_dt;
             if self.settle_timer >= self.config.settle_delay_secs {
-                // Zero residual micro-jitter cleanly on sleep entry.
                 self.prev_nodes.clone_from(&self.nodes);
                 self.angular_vel = 0.0;
                 self.settled = true;
@@ -477,11 +589,26 @@ impl CharmPhysics {
 }
 
 #[inline]
-fn clamp_anchor_x(x: f32, bounds: Option<(f32, f32)>) -> f32 {
-    match bounds {
-        Some((lo, hi)) => x.clamp(lo.min(hi), lo.max(hi)),
-        None => x,
-    }
+fn clamp_anchor_pos(
+    pos: Vec2,
+    mode: AnchorMode,
+    x_bounds: Option<(f32, f32)>,
+    y_bounds: Option<(f32, f32)>,
+) -> Vec2 {
+    let safe_x = if pos.x.is_finite() { pos.x } else { 400.0 };
+    let safe_y = if pos.y.is_finite() { pos.y } else { 0.0 };
+    let x = match x_bounds {
+        Some((lo, hi)) => safe_x.clamp(lo.min(hi), lo.max(hi)),
+        None => safe_x,
+    };
+    let y = match mode {
+        AnchorMode::TopEdge => y_bounds.map(|(lo, hi)| lo.min(hi)).unwrap_or(0.0),
+        AnchorMode::PinAnywhere => match y_bounds {
+            Some((lo, hi)) => safe_y.clamp(lo.min(hi), lo.max(hi)),
+            None => safe_y.max(0.0),
+        },
+    };
+    Vec2::new(x, y)
 }
 
 /// Rotates a 2D vector in screen coordinates (`+x` right, `+y` down) by `angle` radians.
@@ -502,7 +629,6 @@ mod tests {
         assert_eq!(physics.nodes().len(), 9);
         assert_eq!(physics.anchor(), Vec2::new(400.0, 0.0));
 
-        // Simulate 1 second of stillness -> should settle into Idle Sleep.
         for _ in 0..60 {
             physics.step(1.0 / 60.0);
         }
@@ -519,15 +645,10 @@ mod tests {
     #[test]
     fn high_refresh_rate_settles_in_consistent_wall_time() {
         let mut physics = CharmPhysics::new(PhysicsConfig::default());
-        // At 240 Hz, step() crosses fixed_dt (120 Hz) every other frame.
-        // 0.6s of wall time (144 frames) must comfortably exceed settle_delay_secs (0.35s).
         for _ in 0..144 {
             physics.step(1.0 / 240.0);
         }
-        assert!(
-            physics.is_settled(),
-            "240 Hz stepping should settle within expected wall-clock delay"
-        );
+        assert!(physics.is_settled());
     }
 
     #[test]
@@ -542,20 +663,30 @@ mod tests {
     }
 
     #[test]
-    fn anchor_drag_respects_horizontal_bounds() {
+    fn anchor_drag_respects_horizontal_bounds_and_pin_anywhere_vertical_bounds() {
         let mut physics = CharmPhysics::new(PhysicsConfig {
             anchor: Vec2::new(200.0, 0.0),
+            anchor_mode: AnchorMode::TopEdge,
             anchor_x_bounds: Some((24.0, 500.0)),
+            anchor_y_bounds: Some((0.0, 600.0)),
             ..Default::default()
         });
         physics.begin_grab(Vec2::new(200.0, 0.0), GrabTarget::Anchor);
-        physics.move_grab(Vec2::new(900.0, 0.0), 1.0 / 60.0);
+        physics.move_grab(Vec2::new(900.0, 250.0), 1.0 / 60.0);
         physics.step(1.0 / 60.0);
         assert!((physics.anchor().x - 500.0).abs() < 1e-4);
+        assert!(
+            physics.anchor().y.abs() < 1e-4,
+            "TopEdge mode must stay pinned at top y"
+        );
+        physics.end_grab();
 
-        physics.move_grab(Vec2::new(-200.0, 0.0), 1.0 / 60.0);
+        physics.set_anchor_mode(AnchorMode::PinAnywhere);
+        physics.begin_grab(physics.anchor(), GrabTarget::Anchor);
+        physics.move_grab(Vec2::new(300.0, 220.0), 1.0 / 60.0);
         physics.step(1.0 / 60.0);
-        assert!((physics.anchor().x - 24.0).abs() < 1e-4);
+        assert!((physics.anchor().x - 300.0).abs() < 1e-4);
+        assert!((physics.anchor().y - 220.0).abs() < 1e-4);
     }
 
     #[test]
@@ -563,7 +694,6 @@ mod tests {
         let mut physics = CharmPhysics::new(PhysicsConfig::default());
         physics.set_anchor(Vec2::new(800.0, 0.0));
         physics.step(1.0 / 120.0);
-        // Bottom node should remain near new anchor, not shoot wildly off screen.
         assert!((physics.hook_pos().x - 800.0).abs() < 350.0);
     }
 
@@ -610,15 +740,13 @@ mod tests {
         physics.step(1.0 / 60.0);
         physics.end_grab();
 
-        // After fling, hook should have horizontal displacement and non-zero angle.
         physics.step(1.0 / 60.0);
         assert!((physics.hook_pos().x - physics.anchor().x).abs() > 10.0);
 
-        // Simulate enough time for damping to bring it back to Idle Sleep.
         for _ in 0..600 {
             physics.step(1.0 / 60.0);
         }
-        assert!(physics.is_settled(), "flung charm should eventually settle");
+        assert!(physics.is_settled());
     }
 
     #[test]
@@ -629,11 +757,9 @@ mod tests {
         }
         assert!(physics.is_settled());
 
-        // Distant cursor should not wake the charm.
         physics.apply_breeze(Vec2::new(10.0, 10.0), Vec2::new(40.0, 0.0), 1.0 / 60.0);
         assert!(physics.is_settled());
 
-        // Fast cursor near charm center should wake and push it.
         let center = physics.charm_center();
         physics.apply_breeze(center, Vec2::new(30.0, 0.0), 1.0 / 60.0);
         assert!(!physics.is_settled());
@@ -650,7 +776,6 @@ mod tests {
         for _ in 0..20 {
             physics.step(1.0 / 60.0);
         }
-        // Swinging right (+x) should keep charm center below & to the right of hook.
         assert!(physics.angle() < 0.0);
         assert!(physics.charm_center().x >= physics.hook_pos().x);
     }
