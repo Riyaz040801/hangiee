@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "mana-crystal",
+  "name": "Arcane Mana Shard",
+  "author": "Riyaz",
+  "version": "1.0.0",
+  "charmImage": "charm.png",
+  "anchorPoint": {
+    "x": 0.5,
+    "y": 0.14
+  },
+  "scale": 1.05,
+  "visuals": {
+    "dropShadow": 0.45,
+    "sheen": 0.55
+  },
+  "physics": {
+    "mass": 1.1,
+    "damping": 0.988,
+    "breezeSensitivity": 0.6,
+    "maxSwingDeg": 65.0
+  },
+  "defaultChain": {
+    "style": "custom",
+    "customSegmentImage": "link.png",
+    "links": 9,
+    "thickness": 1.0,
+    "color": "#6BE2FF",
+    "clasp": "magnetic"
+  },
+  "sound": {
+    "clinkSfx": null,
+    "enabledByDefault": false
+  }
+}

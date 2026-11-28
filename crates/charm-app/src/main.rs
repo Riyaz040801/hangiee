@@ -4,7 +4,10 @@
 
 mod sfx;
 
-use charm_packs::{CharmProfileEntry, ProfilesStore};
+use charm_packs::{
+    CharmProfileEntry, LoadedCharmPack, ModuleCommand, ModuleRegistry, ProfilesStore, TriggerEvent,
+    discover_packs_in_dir, install_pack_into_dir, load_pack, user_packs_dir,
+};
 use charm_physics::{AnchorMode, CharmPhysics, GrabTarget, PhysicsConfig};
 use charm_platform::{
     MonitorRect, OverlayClickThrough, PointerTracker, configure_overlay_window,
@@ -15,8 +18,8 @@ use charm_render::{
     suggest_anchor_point,
 };
 use charm_studio::{
-    ImportTarget, StudioCharmSummary, StudioCommand, StudioOutcome, StudioProfileSummary,
-    StudioWindow, StudioWorkspaceState, load_png_rgba,
+    ImportTarget, StudioCharmSummary, StudioCommand, StudioOutcome, StudioPackSummary,
+    StudioProfileSummary, StudioWindow, StudioWorkspaceState, load_png_rgba,
 };
 use glam::Vec2;
 use sfx::ClinkAudio;
@@ -87,6 +90,7 @@ struct CharmRuntime {
     sfx_enabled: bool,
     last_clink: Instant,
     was_grabbed: bool,
+    was_settled: bool,
 }
 
 struct MonitorOverlay {
@@ -130,6 +134,8 @@ struct HangieeApp {
     tray: Option<TrayState>,
     audio: ClinkAudio,
     paused: bool,
+    available_packs: Vec<StudioPackSummary>,
+    modules: ModuleRegistry,
     last_fullscreen_check: Instant,
     last_tick: Instant,
 }
@@ -156,6 +162,8 @@ impl HangieeApp {
             tray: None,
             audio: ClinkAudio::new(),
             paused: false,
+            available_packs: discover_all_packs(),
+            modules: ModuleRegistry::new(),
             last_fullscreen_check: Instant::now() - FULLSCREEN_POLL_INTERVAL,
             last_tick: Instant::now(),
         }
@@ -278,6 +286,10 @@ impl HangieeApp {
             anchor_y_bounds: Some((min_bounds.y, max_bounds.y)),
             link_count: appearance.chain_links,
             charm_hook_offset: appearance.charm_hook_offset(),
+            charm_mass: entry.mass,
+            damping: entry.damping,
+            breeze_sensitivity: entry.breeze_sensitivity,
+            max_swing_deg: entry.max_swing_deg,
             ..Default::default()
         });
         physics.reset();
@@ -297,6 +309,7 @@ impl HangieeApp {
             sfx_enabled: entry.sfx_enabled,
             last_clink: Instant::now() - SFX_COOLDOWN,
             was_grabbed: false,
+            was_settled: false,
         }
     }
 
@@ -339,6 +352,10 @@ impl HangieeApp {
                     custom_segment_path: c.custom_segment_path.clone(),
                     tint_custom_segment: c.appearance.tint_custom_segment,
                     sfx_enabled: c.sfx_enabled,
+                    mass: c.physics.config().charm_mass,
+                    damping: c.physics.config().damping,
+                    breeze_sensitivity: c.physics.config().breeze_sensitivity,
+                    max_swing_deg: c.physics.config().max_swing_deg,
                 }
             })
             .collect();
@@ -556,6 +573,7 @@ impl HangieeApp {
                 })
                 .collect(),
             active_profile_id: self.store.active_profile_id.clone(),
+            packs: self.available_packs.clone(),
             charms: self
                 .charms
                 .iter()
@@ -564,6 +582,10 @@ impl HangieeApp {
                     monitor_index: c.monitor_index,
                     anchor_mode: c.physics.anchor_mode(),
                     sfx_enabled: c.sfx_enabled,
+                    mass: c.physics.config().charm_mass,
+                    damping: c.physics.config().damping,
+                    breeze_sensitivity: c.physics.config().breeze_sensitivity,
+                    max_swing_deg: c.physics.config().max_swing_deg,
                 })
                 .collect(),
             selected_charm: sel,
@@ -581,6 +603,7 @@ impl HangieeApp {
 
     fn open_studio(&mut self, event_loop: &ActiveEventLoop) {
         self.refresh_monitors(event_loop);
+        self.available_packs = discover_all_packs();
         if let Some(studio) = &self.studio {
             studio.bring_to_front();
             return;
@@ -620,57 +643,79 @@ impl HangieeApp {
 
         // Handle async picked file targeting its originating `target_charm_id`.
         if let Some((target_id, import_target, path)) = outcome.picked_file {
-            let max_dim = self
-                .studio
-                .as_ref()
-                .map(|s| s.max_texture_dim())
-                .unwrap_or(4096);
-            match load_png_rgba(&path, max_dim) {
-                Ok(img) => {
-                    let arc = Arc::new(img);
-                    if let Some(charm) = self.charms.iter_mut().find(|c| c.runtime_id == target_id)
-                    {
-                        match import_target {
-                            ImportTarget::CharmPng => {
-                                charm.appearance.anchor_point = suggest_anchor_point(&arc);
-                                charm.appearance.charm_image = arc;
-                                charm.charm_image_path = Some(path.clone());
-                            }
-                            ImportTarget::CustomLinkPng => {
-                                charm.appearance.custom_segment_image = Some(arc);
-                                charm.appearance.chain_style = ChainStyle::CustomSegment;
-                                charm.custom_segment_path = Some(path.clone());
-                            }
-                        }
-                        charm.hit_mask = CharmHitMask::from_appearance(&charm.appearance);
-                        charm
-                            .physics
-                            .set_charm_hook_offset(charm.appearance.charm_hook_offset());
-                        if let Some(overlay) = self.overlays.get_mut(&charm.monitor_index) {
-                            overlay
-                                .renderer
-                                .sync_charm_textures(charm.runtime_id, &charm.appearance);
-                            overlay.needs_draw = true;
-                            overlay.window.request_redraw();
-                        }
+            if import_target == ImportTarget::CharmPack {
+                match self.install_and_apply_pack_to_runtime_id(target_id, &path) {
+                    Ok(msg) => {
                         dirty_profile = true;
                         let sel_id = self.charms.get(self.selected_charm).map(|c| c.runtime_id);
                         if sel_id == Some(target_id) {
                             refresh_studio_charm = true;
                         }
                         if let Some(studio) = &mut self.studio {
-                            studio.set_status(format!(
-                                "Imported PNG: {}",
-                                path.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("image.png")
-                            ));
+                            studio.set_status(msg);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(studio) = &mut self.studio {
+                            studio.set_status(format!("Pack install failed: {err}"));
                         }
                     }
                 }
-                Err(err) => {
-                    if let Some(studio) = &mut self.studio {
-                        studio.set_status(format!("Import failed: {err}"));
+            } else {
+                let max_dim = self
+                    .studio
+                    .as_ref()
+                    .map(|s| s.max_texture_dim())
+                    .unwrap_or(4096);
+                match load_png_rgba(&path, max_dim) {
+                    Ok(img) => {
+                        let arc = Arc::new(img);
+                        if let Some(charm) =
+                            self.charms.iter_mut().find(|c| c.runtime_id == target_id)
+                        {
+                            match import_target {
+                                ImportTarget::CharmPng => {
+                                    charm.appearance.anchor_point = suggest_anchor_point(&arc);
+                                    charm.appearance.charm_image = arc;
+                                    charm.charm_image_path = Some(path.clone());
+                                }
+                                ImportTarget::CustomLinkPng => {
+                                    charm.appearance.custom_segment_image = Some(arc);
+                                    charm.appearance.chain_style = ChainStyle::CustomSegment;
+                                    charm.custom_segment_path = Some(path.clone());
+                                }
+                                ImportTarget::CharmPack => unreachable!(),
+                            }
+                            charm.hit_mask = CharmHitMask::from_appearance(&charm.appearance);
+                            charm
+                                .physics
+                                .set_charm_hook_offset(charm.appearance.charm_hook_offset());
+                            if let Some(overlay) = self.overlays.get_mut(&charm.monitor_index) {
+                                overlay
+                                    .renderer
+                                    .sync_charm_textures(charm.runtime_id, &charm.appearance);
+                                overlay.needs_draw = true;
+                                overlay.window.request_redraw();
+                            }
+                            dirty_profile = true;
+                            let sel_id = self.charms.get(self.selected_charm).map(|c| c.runtime_id);
+                            if sel_id == Some(target_id) {
+                                refresh_studio_charm = true;
+                            }
+                            if let Some(studio) = &mut self.studio {
+                                studio.set_status(format!(
+                                    "Imported PNG: {}",
+                                    path.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("image.png")
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(studio) = &mut self.studio {
+                            studio.set_status(format!("Import failed: {err}"));
+                        }
                     }
                 }
             }
@@ -832,6 +877,10 @@ impl HangieeApp {
                             custom_segment_path: src.custom_segment_path.clone(),
                             tint_custom_segment: src.appearance.tint_custom_segment,
                             sfx_enabled: src.sfx_enabled,
+                            mass: src.physics.config().charm_mass,
+                            damping: src.physics.config().damping,
+                            breeze_sensitivity: src.physics.config().breeze_sensitivity,
+                            max_swing_deg: src.physics.config().max_swing_deg,
                         };
                         if entry.anchor_mode == AnchorMode::PinAnywhere {
                             entry.anchor[1] =
@@ -856,8 +905,12 @@ impl HangieeApp {
                         dirty_profile = true;
                     }
                 }
-                StudioCommand::RenameSelectedCharm(name) => {
-                    if let Some(c) = self.charms.get_mut(sel_idx) {
+                StudioCommand::RenameSelectedCharm(target_runtime_id, name) => {
+                    if let Some(c) = self
+                        .charms
+                        .iter_mut()
+                        .find(|c| c.runtime_id == target_runtime_id)
+                    {
                         let trimmed = name.trim();
                         if !trimmed.is_empty() && c.name != trimmed {
                             c.name = trimmed.to_string();
@@ -932,6 +985,62 @@ impl HangieeApp {
                         }
                     }
                     update_tray_checks = true;
+                }
+                StudioCommand::ApplyPack(path) => {
+                    if let Some(target_id) = self.charms.get(sel_idx).map(|c| c.runtime_id) {
+                        let res = if !path.is_dir() && user_packs_dir().is_some() {
+                            self.install_and_apply_pack_to_runtime_id(target_id, &path)
+                        } else {
+                            load_pack(&path)
+                                .map(|loaded| {
+                                    let name = loaded.manifest.name.clone();
+                                    self.apply_loaded_pack_to_runtime_id(target_id, &loaded);
+                                    format!("Applied .charm pack: {name}")
+                                })
+                                .map_err(|e| e.to_string())
+                        };
+                        match res {
+                            Ok(msg) => {
+                                refresh_studio_charm = true;
+                                dirty_profile = true;
+                                if let Some(studio) = &mut self.studio {
+                                    studio.set_status(msg);
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(studio) = &mut self.studio {
+                                    studio.set_status(format!("Failed to load pack: {err}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                StudioCommand::InstallPack(path) => {
+                    if let Some(target_id) = self.charms.get(sel_idx).map(|c| c.runtime_id) {
+                        match self.install_and_apply_pack_to_runtime_id(target_id, &path) {
+                            Ok(msg) => {
+                                refresh_studio_charm = true;
+                                dirty_profile = true;
+                                if let Some(studio) = &mut self.studio {
+                                    studio.set_status(msg);
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(studio) = &mut self.studio {
+                                    studio.set_status(format!("Pack install failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                StudioCommand::RefreshPacks => {
+                    self.available_packs = discover_all_packs();
+                    if let Some(studio) = &mut self.studio {
+                        studio.set_status(format!(
+                            "Refreshed packs ({} available).",
+                            self.available_packs.len()
+                        ));
+                    }
                 }
             }
         }
@@ -1070,12 +1179,118 @@ impl HangieeApp {
         self.last_tick = Instant::now();
     }
 
+    fn apply_loaded_pack_to_runtime_id(&mut self, runtime_id: u64, loaded: &LoadedCharmPack) {
+        let Some(charm) = self.charms.iter_mut().find(|c| c.runtime_id == runtime_id) else {
+            return;
+        };
+        charm.name = loaded.manifest.name.clone();
+        charm.sfx_enabled = loaded.manifest.sound.enabled_by_default;
+        charm.charm_image_path = loaded.charm_image_path.clone();
+        charm.custom_segment_path = loaded.custom_segment_path.clone();
+        charm.appearance.charm_image = Arc::new(loaded.charm_image.clone());
+        charm.appearance.anchor_point = Vec2::new(
+            loaded.manifest.anchor_point.x,
+            loaded.manifest.anchor_point.y,
+        );
+        charm.appearance.scale = loaded.manifest.scale;
+        charm.appearance.drop_shadow = loaded.manifest.visuals.drop_shadow.0;
+        charm.appearance.sheen = loaded.manifest.visuals.sheen;
+        charm.appearance.chain_style = loaded.chain_style;
+        charm.appearance.chain_links = loaded.manifest.default_chain.links;
+        charm.appearance.chain_thickness = loaded.manifest.default_chain.thickness;
+        charm.appearance.chain_color = loaded.chain_color;
+        charm.appearance.clasp_style = loaded.clasp_style;
+        charm.appearance.custom_segment_image = loaded.custom_segment_image.clone().map(Arc::new);
+        charm.appearance.tint_custom_segment = false;
+        charm.hit_mask = CharmHitMask::from_appearance(&charm.appearance);
+
+        charm.physics.set_link_count(charm.appearance.chain_links);
+        charm
+            .physics
+            .set_charm_hook_offset(charm.appearance.charm_hook_offset());
+        charm.physics.set_tuning(
+            loaded.manifest.physics.mass,
+            loaded.manifest.physics.damping,
+            loaded.manifest.physics.breeze_sensitivity,
+            loaded.manifest.physics.max_swing_deg,
+        );
+
+        if let Some(overlay) = self.overlays.get_mut(&charm.monitor_index) {
+            overlay
+                .renderer
+                .sync_charm_textures(charm.runtime_id, &charm.appearance);
+            overlay.needs_draw = true;
+            overlay.window.request_redraw();
+        }
+        self.sync_audio_usage();
+    }
+
+    fn install_and_apply_pack_to_runtime_id(
+        &mut self,
+        runtime_id: u64,
+        source: &std::path::Path,
+    ) -> Result<String, String> {
+        let packs_dir = user_packs_dir()
+            .ok_or_else(|| "unable to determine user packs directory".to_string())?;
+        let installed = install_pack_into_dir(source, &packs_dir).map_err(|e| e.to_string())?;
+        self.available_packs = discover_all_packs();
+        if self.charms.iter().any(|c| c.runtime_id == runtime_id) {
+            self.apply_loaded_pack_to_runtime_id(runtime_id, &installed);
+            Ok(format!(
+                "Installed & applied .charm pack: {} v{}",
+                installed.manifest.name, installed.manifest.version
+            ))
+        } else {
+            Ok(format!(
+                "Installed .charm pack: {} v{}",
+                installed.manifest.name, installed.manifest.version
+            ))
+        }
+    }
+
+    fn dispatch_module_trigger(&mut self, charm_idx: usize, event: TriggerEvent) {
+        if !self.modules.has_enabled() {
+            return;
+        }
+        let Some(charm_id) = self.charms.get(charm_idx).map(|c| c.runtime_id) else {
+            return;
+        };
+        let mut cmds = Vec::new();
+        self.modules.dispatch(charm_id, &event, &mut cmds);
+        for cmd in cmds {
+            match cmd {
+                ModuleCommand::ApplyImpulse { x, y } => {
+                    if let Some(c) = self.charms.get_mut(charm_idx) {
+                        c.physics.apply_impulse(Vec2::new(x, y));
+                        if let Some(o) = self.overlays.get_mut(&c.monitor_index) {
+                            o.needs_draw = true;
+                        }
+                    }
+                }
+                ModuleCommand::PlaySfx { intensity } => {
+                    if self.charms.get(charm_idx).is_some_and(|c| c.sfx_enabled) {
+                        self.audio.play_clink(intensity.clamp(0.05, 1.0));
+                    }
+                }
+                ModuleCommand::RequestRedraw => {
+                    if let Some(c) = self.charms.get(charm_idx)
+                        && let Some(o) = self.overlays.get_mut(&c.monitor_index)
+                    {
+                        o.needs_draw = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn step_all_physics_and_sfx(&mut self, dt: f32) -> Vec<usize> {
         let now = Instant::now();
         let mut active_monitors = Vec::new();
         let mut any_awake = false;
+        let has_modules = self.modules.has_enabled();
+        let mut pending_triggers: Vec<(usize, TriggerEvent)> = Vec::new();
 
-        for c in &mut self.charms {
+        for (idx, c) in self.charms.iter_mut().enumerate() {
             let grabbed_now = c.physics.is_grabbed();
             let active = c.physics.step(dt);
             if active || grabbed_now {
@@ -1085,6 +1300,19 @@ impl HangieeApp {
             let speed = c.physics.hook_speed();
             let just_released = c.was_grabbed && !grabbed_now;
             c.was_grabbed = grabbed_now;
+
+            let settled_now = c.physics.is_settled();
+            if has_modules {
+                if just_released {
+                    pending_triggers.push((idx, TriggerEvent::GrabRelease { speed }));
+                }
+                if settled_now && !c.was_settled {
+                    pending_triggers.push((idx, TriggerEvent::IdleSleepEntered));
+                } else if !settled_now && c.was_settled {
+                    pending_triggers.push((idx, TriggerEvent::IdleSleepWoken));
+                }
+            }
+            c.was_settled = settled_now;
 
             if c.sfx_enabled
                 && !grabbed_now
@@ -1102,6 +1330,9 @@ impl HangieeApp {
 
         // Skip O(N^2) collision checks during Idle Sleep when all charms are settled.
         if !any_awake {
+            for (idx, ev) in pending_triggers {
+                self.dispatch_module_trigger(idx, ev);
+            }
             return active_monitors;
         }
 
@@ -1130,6 +1361,21 @@ impl HangieeApp {
                         self.charms[i].physics.apply_impulse(-push);
                         self.charms[j].physics.apply_impulse(push);
 
+                        if has_modules && approach_speed > 60.0 {
+                            pending_triggers.push((
+                                i,
+                                TriggerEvent::CharmCollision {
+                                    impact_speed: approach_speed,
+                                },
+                            ));
+                            pending_triggers.push((
+                                j,
+                                TriggerEvent::CharmCollision {
+                                    impact_speed: approach_speed,
+                                },
+                            ));
+                        }
+
                         let sfx_ok = (self.charms[i].sfx_enabled || self.charms[j].sfx_enabled)
                             && now.duration_since(self.charms[i].last_clink) >= SFX_COOLDOWN
                             && now.duration_since(self.charms[j].last_clink) >= SFX_COOLDOWN;
@@ -1146,6 +1392,10 @@ impl HangieeApp {
                     }
                 }
             }
+        }
+
+        for (idx, ev) in pending_triggers {
+            self.dispatch_module_trigger(idx, ev);
         }
 
         active_monitors
@@ -1423,6 +1673,7 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                             GrabTarget::Charm
                         };
                         self.charms[idx].physics.begin_grab(pos, target);
+                        self.dispatch_module_trigger(idx, TriggerEvent::GrabStart);
                         if changed_selection && let Some(studio) = &mut self.studio {
                             studio.sync_selected_charm(&self.charms[idx].appearance);
                         }
@@ -1578,6 +1829,65 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
         };
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
+}
+
+fn discover_all_packs() -> Vec<StudioPackSummary> {
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    if let Some(dir) = user_packs_dir() {
+        for p in discover_packs_in_dir(&dir) {
+            if seen_ids.insert(p.id.clone()) {
+                out.push(StudioPackSummary {
+                    id: p.id,
+                    name: p.name,
+                    author: p.author,
+                    version: p.version,
+                    source_label: "Installed".to_string(),
+                    path: p.path,
+                });
+            }
+        }
+    }
+
+    let mut starter_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        starter_dirs.push(exe_dir.join("assets").join("starter-charms"));
+        // macOS .app bundle Contents/Resources/assets/starter-charms
+        starter_dirs.push(exe_dir.join("../Resources/assets/starter-charms"));
+        // Linux FHS prefix /usr/share/hangiee/assets/starter-charms
+        starter_dirs.push(exe_dir.join("../share/hangiee/assets/starter-charms"));
+    }
+    let dev_starters =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter-charms");
+    starter_dirs.push(dev_starters);
+
+    for dir in starter_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for p in discover_packs_in_dir(&dir) {
+            if seen_ids.insert(p.id.clone()) {
+                out.push(StudioPackSummary {
+                    id: p.id,
+                    name: p.name,
+                    author: p.author,
+                    version: p.version,
+                    source_label: "Starter".to_string(),
+                    path: p.path,
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.source_label
+            .cmp(&b.source_label)
+            .then(a.name.cmp(&b.name))
+    });
+    out
 }
 
 fn build_tray_icon() -> Icon {

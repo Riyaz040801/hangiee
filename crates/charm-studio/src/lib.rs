@@ -22,11 +22,12 @@ const PREVIEW_LOGICAL_WIDTH: f32 = 340.0;
 const PREVIEW_LOGICAL_HEIGHT: f32 = 430.0;
 const ANCHOR_EDITOR_BOX: f32 = 176.0;
 
-/// Which asset slot an imported PNG targets.
+/// Which asset slot an imported file targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportTarget {
     CharmPng,
     CustomLinkPng,
+    CharmPack,
 }
 
 /// Summary of a profile displayed in the Studio profile switcher.
@@ -36,6 +37,17 @@ pub struct StudioProfileSummary {
     pub name: String,
 }
 
+/// Summary of an installed or starter `.charm` pack shown in Studio.
+#[derive(Debug, Clone)]
+pub struct StudioPackSummary {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub version: String,
+    pub source_label: String,
+    pub path: PathBuf,
+}
+
 /// Summary of a charm instance in the active profile.
 #[derive(Debug, Clone)]
 pub struct StudioCharmSummary {
@@ -43,6 +55,10 @@ pub struct StudioCharmSummary {
     pub monitor_index: usize,
     pub anchor_mode: AnchorMode,
     pub sfx_enabled: bool,
+    pub mass: f32,
+    pub damping: f32,
+    pub breeze_sensitivity: f32,
+    pub max_swing_deg: f32,
 }
 
 /// Read/write snapshot passed from `charm-app` to `StudioWindow` for multi-charm,
@@ -51,6 +67,7 @@ pub struct StudioCharmSummary {
 pub struct StudioWorkspaceState {
     pub profiles: Vec<StudioProfileSummary>,
     pub active_profile_id: String,
+    pub packs: Vec<StudioPackSummary>,
     pub charms: Vec<StudioCharmSummary>,
     pub selected_charm: usize,
     pub selected_runtime_id: u64,
@@ -70,12 +87,15 @@ pub enum StudioCommand {
     AddCharm,
     DuplicateCharm,
     RemoveCharm(usize),
-    RenameSelectedCharm(String),
+    RenameSelectedCharm(u64, String),
     SetSelectedMonitor(usize),
     SetSelectedAnchorMode(AnchorMode),
     SetSelectedSfx(bool),
     SetFullscreenAutoHide(bool),
     SetLaunchOnStartup(bool),
+    ApplyPack(PathBuf),
+    InstallPack(PathBuf),
+    RefreshPacks,
 }
 
 /// Result emitted by `StudioWindow` for `charm-app` to synchronize the desktop overlay.
@@ -146,6 +166,7 @@ pub struct StudioWindow {
     new_profile_name: String,
     charm_name_buf: String,
     last_synced_runtime_id: u64,
+    selected_pack_id: Option<String>,
     status_message: Option<String>,
 }
 
@@ -292,8 +313,10 @@ impl StudioWindow {
             new_profile_name: String::new(),
             charm_name_buf: String::new(),
             last_synced_runtime_id: 0,
+            selected_pack_id: None,
             status_message: Some(
-                "Drop any transparent PNG onto this window to customize your charm.".to_string(),
+                "Drop a .charm pack or transparent PNG onto this window to customize your charm."
+                    .to_string(),
             ),
         })
     }
@@ -337,6 +360,7 @@ impl StudioWindow {
             appearance.custom_segment_image.as_deref(),
         );
         self.sync_preview_physics(appearance);
+        self.last_synced_runtime_id = 0;
         self.window.request_redraw();
     }
 
@@ -427,7 +451,21 @@ impl StudioWindow {
             }
             WindowEvent::DroppedFile(path) => {
                 self.hovered_drop_file = false;
-                if self.import_png_path(
+                let is_pack_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("charm") || e.eq_ignore_ascii_case("zip")
+                });
+                if is_pack_ext || path.is_dir() {
+                    if path.is_dir() && !path.join("manifest.json").is_file() {
+                        self.status_message = Some(
+                            "Dropped folder does not contain a manifest.json charm pack."
+                                .to_string(),
+                        );
+                    } else {
+                        outcome
+                            .commands
+                            .push(StudioCommand::InstallPack(path.to_path_buf()));
+                    }
+                } else if self.import_png_path(
                     path,
                     self.drop_mode,
                     workspace.selected_runtime_id,
@@ -480,10 +518,15 @@ impl StudioWindow {
         if self.pending_pick.is_some() {
             return;
         }
-        let fut = rfd::AsyncFileDialog::new()
-            .set_parent(&*self.window)
-            .add_filter("PNG Image", &["png"])
-            .pick_file();
+        let dialog = rfd::AsyncFileDialog::new().set_parent(&*self.window);
+        let fut = match target {
+            ImportTarget::CharmPack => dialog
+                .add_filter("Hangiee Charm Pack (.charm / .zip)", &["charm", "zip"])
+                .pick_file(),
+            ImportTarget::CharmPng | ImportTarget::CustomLinkPng => {
+                dialog.add_filter("PNG Image", &["png"]).pick_file()
+            }
+        };
         self.pending_pick = Some(PendingFilePick {
             target_charm_id,
             target,
@@ -537,6 +580,7 @@ impl StudioWindow {
                                 .unwrap_or("link.png")
                         ));
                     }
+                    ImportTarget::CharmPack => return false,
                 }
                 true
             }
@@ -738,6 +782,19 @@ impl StudioWindow {
                     });
 
                     if let Some(sel) = workspace.charms.get(workspace.selected_charm) {
+                        let cfg = self.preview_physics.config();
+                        if (cfg.charm_mass - sel.mass).abs() > 1e-4
+                            || (cfg.damping - sel.damping).abs() > 1e-4
+                            || (cfg.breeze_sensitivity - sel.breeze_sensitivity).abs() > 1e-4
+                            || (cfg.max_swing_deg - sel.max_swing_deg).abs() > 1e-3
+                        {
+                            self.preview_physics.set_tuning(
+                                sel.mass,
+                                sel.damping,
+                                sel.breeze_sensitivity,
+                                sel.max_swing_deg,
+                            );
+                        }
                         if self.last_synced_runtime_id != workspace.selected_runtime_id {
                             self.charm_name_buf = sel.name.clone();
                             self.last_synced_runtime_id = workspace.selected_runtime_id;
@@ -758,9 +815,10 @@ impl StudioWindow {
                                     self.charm_name_buf = sel.name.clone();
                                 } else {
                                     self.charm_name_buf = trimmed.clone();
-                                    outcome
-                                        .commands
-                                        .push(StudioCommand::RenameSelectedCharm(trimmed));
+                                    outcome.commands.push(StudioCommand::RenameSelectedCharm(
+                                        workspace.selected_runtime_id,
+                                        trimmed,
+                                    ));
                                 }
                             }
                         });
@@ -824,11 +882,66 @@ impl StudioWindow {
                     }
 
                     ui.separator();
+                    ui.heading("Starter & Installed .charm Packs");
+                    if !workspace.packs.is_empty() {
+                        let selected_idx = self
+                            .selected_pack_id
+                            .as_ref()
+                            .and_then(|id| workspace.packs.iter().position(|p| &p.id == id))
+                            .unwrap_or(0);
+                        let cur_pack = &workspace.packs[selected_idx];
+                        if self.selected_pack_id.as_deref() != Some(cur_pack.id.as_str()) {
+                            self.selected_pack_id = Some(cur_pack.id.clone());
+                        }
+                        let cur_label = format!(
+                            "{} — by {} [{}]",
+                            cur_pack.name, cur_pack.author, cur_pack.source_label
+                        );
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("charm_pack_combo")
+                                .selected_text(cur_label)
+                                .show_ui(ui, |ui| {
+                                    for p in &workspace.packs {
+                                        let label = format!(
+                                            "{} — by {} [{} v{}]",
+                                            p.name, p.author, p.source_label, p.version
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                self.selected_pack_id.as_deref()
+                                                    == Some(p.id.as_str()),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected_pack_id = Some(p.id.clone());
+                                        }
+                                    }
+                                });
+                            if ui.button("Apply Pack").clicked() {
+                                outcome
+                                    .commands
+                                    .push(StudioCommand::ApplyPack(cur_pack.path.clone()));
+                            }
+                        });
+                    } else {
+                        ui.label("No .charm packs discovered yet.");
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Install .charm Pack...").clicked() {
+                            request_pick = Some(ImportTarget::CharmPack);
+                        }
+                        if ui.button("Refresh Packs").clicked() {
+                            outcome.commands.push(StudioCommand::RefreshPacks);
+                        }
+                    });
+
+                    ui.separator();
                     ui.heading("Charm Importer & Hook Anchor");
                     if self.hovered_drop_file {
                         ui.colored_label(
                             egui::Color32::LIGHT_BLUE,
-                            "Release file to import PNG...",
+                            "Release file to import PNG or install .charm pack...",
                         );
                     }
                     ui.horizontal(|ui| {
@@ -906,6 +1019,16 @@ impl StudioWindow {
                         if ui.button("Auto-Detect Hook").clicked() {
                             auto_detect_anchor = true;
                         }
+                        if ui.button("Copy Coords").clicked() {
+                            let coords = format!(
+                                r#""anchorPoint": {{ "x": {:.2}, "y": {:.2} }}"#,
+                                appearance.anchor_point.x, appearance.anchor_point.y
+                            );
+                            ui.ctx().copy_text(coords);
+                            self.status_message = Some(
+                                "Copied anchorPoint JSON coordinates to clipboard.".to_string(),
+                            );
+                        }
                     });
 
                     ui.separator();
@@ -981,7 +1104,7 @@ impl StudioWindow {
 
                     if ui
                         .add(
-                            egui::Slider::new(&mut appearance.chain_thickness, 0.5..=2.2)
+                            egui::Slider::new(&mut appearance.chain_thickness, 0.4..=2.5)
                                 .text("Thickness"),
                         )
                         .changed()
@@ -1019,7 +1142,8 @@ impl StudioWindow {
 
                     if ui
                         .add(
-                            egui::Slider::new(&mut appearance.scale, 0.4..=2.2).text("Charm Scale"),
+                            egui::Slider::new(&mut appearance.scale, 0.25..=3.0)
+                                .text("Charm Scale"),
                         )
                         .changed()
                     {
@@ -1256,10 +1380,17 @@ fn fit_aspect_rect(bounds: egui::Rect, (w, h): (u32, u32)) -> egui::Rect {
 
 /// Decodes an image file (PNG) into a validated `RgbaImage` within `max_dim`.
 pub fn load_png_rgba(path: &Path, max_dim: u32) -> Result<RgbaImage, String> {
-    let reader = image::ImageReader::open(path)
+    let limit = max_dim.clamp(1, 4096);
+    let mut reader = image::ImageReader::open(path)
         .map_err(|e| format!("unable to open {}: {e}", path.display()))?
         .with_guessed_format()
         .map_err(|e| format!("unrecognized image format: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(limit);
+    limits.max_image_height = Some(limit);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+
     let dyn_img = reader
         .decode()
         .map_err(|e| format!("unable to decode image: {e}"))?;
@@ -1268,7 +1399,6 @@ pub fn load_png_rgba(path: &Path, max_dim: u32) -> Result<RgbaImage, String> {
     if w == 0 || h == 0 {
         return Err("image has zero dimensions".to_string());
     }
-    let limit = max_dim.min(4096);
     if w > limit || h > limit {
         return Err(format!("image too large ({w}x{h}; max {limit}x{limit})"));
     }

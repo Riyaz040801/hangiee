@@ -1,4 +1,13 @@
-//! Layout profiles (`profiles.json`) and pack metadata for Hangiee.
+//! Layout profiles (`profiles.json`), `.charm` pack loading/validation, and v1.1+ Module hooks.
+
+pub mod modules;
+pub mod pack;
+
+pub use modules::{CharmModule, ModuleCommand, ModuleRegistry, TriggerEvent};
+pub use pack::{
+    CharmManifest, InstalledPackSummary, LoadedCharmPack, PackError, discover_packs_in_dir,
+    install_pack_into_dir, load_pack, load_pack_from_dir, load_pack_from_zip, user_packs_dir,
+};
 
 use charm_physics::AnchorMode;
 use charm_render::{ChainStyle, CharmAppearance, ClaspStyle};
@@ -28,11 +37,16 @@ pub struct CharmProfileEntry {
     pub custom_segment_path: Option<PathBuf>,
     pub tint_custom_segment: bool,
     pub sfx_enabled: bool,
+    pub mass: f32,
+    pub damping: f32,
+    pub breeze_sensitivity: f32,
+    pub max_swing_deg: f32,
 }
 
 impl Default for CharmProfileEntry {
     fn default() -> Self {
         let app = CharmAppearance::default();
+        let phys = charm_physics::PhysicsConfig::default();
         Self {
             id: "charm-1".to_string(),
             name: "Evil Eye".to_string(),
@@ -52,6 +66,10 @@ impl Default for CharmProfileEntry {
             custom_segment_path: None,
             tint_custom_segment: app.tint_custom_segment,
             sfx_enabled: false,
+            mass: phys.charm_mass,
+            damping: phys.damping,
+            breeze_sensitivity: phys.breeze_sensitivity,
+            max_swing_deg: phys.max_swing_deg,
         }
     }
 }
@@ -79,7 +97,7 @@ impl CharmProfileEntry {
             0.14
         };
         self.scale = if self.scale.is_finite() {
-            self.scale.clamp(0.4, 2.2)
+            self.scale.clamp(0.25, 3.0)
         } else {
             1.0
         };
@@ -95,7 +113,7 @@ impl CharmProfileEntry {
         };
         self.chain_links = self.chain_links.clamp(2, 24);
         self.chain_thickness = if self.chain_thickness.is_finite() {
-            self.chain_thickness.clamp(0.5, 2.2)
+            self.chain_thickness.clamp(0.4, 2.5)
         } else {
             1.0
         };
@@ -106,6 +124,26 @@ impl CharmProfileEntry {
                 1.0
             };
         }
+        self.mass = if self.mass.is_finite() {
+            self.mass.clamp(0.1, 10.0)
+        } else {
+            1.1
+        };
+        self.damping = if self.damping.is_finite() {
+            self.damping.clamp(0.85, 0.999)
+        } else {
+            0.988
+        };
+        self.breeze_sensitivity = if self.breeze_sensitivity.is_finite() {
+            self.breeze_sensitivity.clamp(0.0, 2.0)
+        } else {
+            0.6
+        };
+        self.max_swing_deg = if self.max_swing_deg.is_finite() {
+            self.max_swing_deg.clamp(5.0, 89.0)
+        } else {
+            65.0
+        };
     }
 }
 
@@ -386,7 +424,7 @@ mod tests {
     #[test]
     fn sanitize_deduplicates_ids_and_repairs_nan_and_bounds() {
         let mut store = ProfilesStore::default();
-        store.profiles.push(LayoutProfile::default()); // duplicate id "default"
+        store.profiles.push(LayoutProfile::default());
         store.profiles[1].charms.push(CharmProfileEntry {
             id: "charm-1".to_string(),
             anchor: [f32::NAN, f32::INFINITY],
@@ -401,7 +439,7 @@ mod tests {
         assert_ne!(c.id, store.profiles[1].charms[0].id);
         assert!(c.anchor[0].is_finite() && c.anchor[1].is_finite());
         assert_eq!(c.chain_links, 24);
-        assert_eq!(c.scale, 0.4);
+        assert_eq!(c.scale, 0.25);
     }
 
     #[test]

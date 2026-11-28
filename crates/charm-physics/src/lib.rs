@@ -328,6 +328,29 @@ impl CharmPhysics {
         self.wake();
     }
 
+    /// Updates charm mass, damping, breeze sensitivity, and max swing angle from a `.charm` pack.
+    pub fn set_tuning(
+        &mut self,
+        charm_mass: f32,
+        damping: f32,
+        breeze_sensitivity: f32,
+        max_swing_deg: f32,
+    ) {
+        if charm_mass.is_finite() {
+            self.config.charm_mass = charm_mass.clamp(0.1, 10.0);
+        }
+        if damping.is_finite() {
+            self.config.damping = damping.clamp(0.85, 0.999);
+        }
+        if breeze_sensitivity.is_finite() {
+            self.config.breeze_sensitivity = breeze_sensitivity.clamp(0.0, 2.0);
+        }
+        if max_swing_deg.is_finite() {
+            self.config.max_swing_deg = max_swing_deg.clamp(5.0, 89.0);
+        }
+        self.wake();
+    }
+
     /// Moves the top anchor point and wakes the simulation without injecting a velocity spike.
     pub fn set_anchor(&mut self, anchor: Vec2) {
         let clamped = clamp_anchor_pos(
