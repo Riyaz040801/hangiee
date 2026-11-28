@@ -1,0 +1,33 @@
+name: Charm Pack Submission / Issue
+description: Share a community .charm pack idea or report an issue with starter packs.
+title: "[Charm Pack]: "
+labels: ["charm-pack"]
+body:
+  - type: input
+    id: pack-id
+    attributes:
+      label: Pack ID & Name
+      placeholder: "e.g. celestial-compass / Celestial Compass"
+    validations:
+      required: true
+  - type: input
+    id: repo-link
+    attributes:
+      label: Pack Repository / Release URL (if sharing)
+      placeholder: "https://github.com/..."
+  - type: textarea
+    id: details
+    attributes:
+      label: Description
+      description: Describe the charm, included chain style/clasp, or pack validation error.
+    validations:
+      required: true
+  - type: checkboxes
+    id: license-check
+    attributes:
+      label: Copyright & Format Check
+      options:
+        - label: Artwork is 100% original or explicitly licensed for redistribution (DMCA-safe).
+          required: true
+        - label: Validated against `docs/CHARM_PACK_GUIDE.md` schema v1.
+          required: true

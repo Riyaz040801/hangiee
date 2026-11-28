@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Creating & Sharing .charm Packs
+    url: https://github.com/Riyaz040801/hangiee/blob/main/docs/CHARM_PACK_GUIDE.md
+    about: Read the manifest.json v1 guide before submitting a charm pack.
+  - name: Contribution Guidelines
+    url: https://github.com/Riyaz040801/hangiee/blob/main/CONTRIBUTING.md
+    about: Setup instructions and PR checklist.
