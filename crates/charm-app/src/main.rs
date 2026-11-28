@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Hangiee desktop overlay entry point: multi-charm overlays across monitors,
 //! saved profiles (`profiles.json`), per-monitor fullscreen auto-hide, optional clink SFX,
 //! Launch-on-Startup, Idle Sleep (0 FPS), and on-demand Customizer Studio.

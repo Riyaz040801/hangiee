@@ -1,0 +1,305 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version label for release artifacts (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0-rc"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Package Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $fallback = if ([string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { "v0.1.0-rc" } else { $env:INPUT_TAG }
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $fallback }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin charm-app
+
+      - name: Package Windows binaries
+        shell: pwsh
+        run: |
+          $bundleName = "hangiee-$env:TAG-windows-x86_64"
+          $stage = "dist/$bundleName"
+          New-Item -ItemType Directory -Force -Path "$stage/assets" | Out-Null
+
+          Copy-Item "target/release/charm-app.exe" "dist/$bundleName.exe"
+          Copy-Item "target/release/charm-app.exe" "$stage/hangiee.exe"
+          Copy-Item -Recurse "assets/starter-charms" "$stage/assets/starter-charms"
+          Copy-Item -Recurse "assets/chains" "$stage/assets/chains"
+          Copy-Item -Recurse "docs" "$stage/docs"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$bundleName.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/hangiee-*-windows-x86_64.exe
+            dist/hangiee-*-windows-x86_64.zip
+
+  build-macos:
+    name: Package macOS (Universal .dmg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG:-v0.1.0-rc}"
+          fi
+          SHORT_VER="${TAG#v}"
+          BUNDLE_VER="${SHORT_VER%%-*}"
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "SHORT_VER=${SHORT_VER}" >> "$GITHUB_ENV"
+          echo "BUNDLE_VER=${BUNDLE_VER}" >> "$GITHUB_ENV"
+
+      - name: Build release binaries (arm64 + x86_64)
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --bin charm-app
+          cargo build --release --locked --target x86_64-apple-darwin --bin charm-app
+
+      - name: Create Hangiee.app and .dmg
+        shell: bash
+        run: |
+          APP_DIR="dist/dmg-root/Hangiee.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources/assets"
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/charm-app \
+            target/x86_64-apple-darwin/release/charm-app \
+            -output "${APP_DIR}/Contents/MacOS/hangiee"
+          chmod +x "${APP_DIR}/Contents/MacOS/hangiee"
+
+          cp -R assets/starter-charms "${APP_DIR}/Contents/Resources/assets/starter-charms"
+          cp -R assets/chains "${APP_DIR}/Contents/Resources/assets/chains"
+          cp LICENSE "${APP_DIR}/Contents/Resources/LICENSE"
+          cp README.md "${APP_DIR}/Contents/Resources/README.md"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Hangiee</string>
+            <key>CFBundleDisplayName</key>
+            <string>Hangiee</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.hangiee.app</string>
+            <key>CFBundleVersion</key>
+            <string>${BUNDLE_VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${SHORT_VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>hangiee</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>LSUIElement</key>
+            <true/>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create \
+            -volname "Hangiee ${TAG}" \
+            -srcfolder dist/dmg-root \
+            -ov \
+            -format UDZO \
+            "dist/hangiee-${TAG}-macos-universal.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/hangiee-*-macos-universal.dmg
+
+  build-linux:
+    name: Package Linux (.tar.gz + .AppImage + Starter Packs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            pkg-config \
+            file \
+            zip \
+            curl
+
+      - name: Resolve version tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "TAG=${INPUT_TAG:-v0.1.0-rc}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin charm-app
+
+      - name: Package .tar.gz and starter .charm packs
+        shell: bash
+        run: |
+          PKG="hangiee-${TAG}-linux-x86_64"
+          STAGE="dist/${PKG}"
+          mkdir -p \
+            "${STAGE}/bin" \
+            "${STAGE}/share/hangiee/assets" \
+            "${STAGE}/share/doc/hangiee" \
+            "${STAGE}/share/applications" \
+            "${STAGE}/share/icons/hicolor/192x192/apps"
+
+          cp target/release/charm-app "${STAGE}/bin/hangiee"
+          chmod +x "${STAGE}/bin/hangiee"
+          cp -R assets/starter-charms "${STAGE}/share/hangiee/assets/starter-charms"
+          cp -R assets/chains "${STAGE}/share/hangiee/assets/chains"
+          cp README.md LICENSE docs/CHARM_PACK_GUIDE.md "${STAGE}/share/doc/hangiee/"
+          cp assets/starter-charms/evil-eye/charm.png "${STAGE}/share/icons/hicolor/192x192/apps/hangiee.png"
+
+          cat > "${STAGE}/share/applications/hangiee.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Hangiee
+          Comment=Lightweight desktop hanging charms and chains
+          Exec=hangiee
+          Icon=hangiee
+          Categories=Utility;
+          Terminal=false
+          EOF
+
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+          mkdir -p dist/starter-packs
+          for pack_dir in assets/starter-charms/*; do
+            if [ -d "$pack_dir" ]; then
+              pack_id="$(basename "$pack_dir")"
+              (cd "$pack_dir" && zip -r "../../../dist/starter-packs/${pack_id}.charm" .)
+            fi
+          done
+          (cd dist/starter-packs && zip -r "../hangiee-${TAG}-starter-packs.zip" ./*.charm)
+
+      - name: Build AppImage
+        shell: bash
+        run: |
+          APPDIR="dist/Hangiee.AppDir"
+          mkdir -p \
+            "${APPDIR}/usr/bin" \
+            "${APPDIR}/usr/share/hangiee/assets" \
+            "${APPDIR}/usr/share/applications" \
+            "${APPDIR}/usr/share/icons/hicolor/192x192/apps"
+
+          cp target/release/charm-app "${APPDIR}/usr/bin/hangiee"
+          chmod +x "${APPDIR}/usr/bin/hangiee"
+          cp -R assets/starter-charms "${APPDIR}/usr/share/hangiee/assets/starter-charms"
+          cp -R assets/chains "${APPDIR}/usr/share/hangiee/assets/chains"
+          cp assets/starter-charms/evil-eye/charm.png "${APPDIR}/hangiee.png"
+          ln -sf hangiee.png "${APPDIR}/.DirIcon"
+          cp assets/starter-charms/evil-eye/charm.png "${APPDIR}/usr/share/icons/hicolor/192x192/apps/hangiee.png"
+
+          cat > "${APPDIR}/hangiee.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Hangiee
+          Comment=Lightweight desktop hanging charms and chains
+          Exec=hangiee
+          Icon=hangiee
+          Categories=Utility;
+          Terminal=false
+          EOF
+          cp "${APPDIR}/hangiee.desktop" "${APPDIR}/usr/share/applications/hangiee.desktop"
+
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/usr/bin/env sh
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          exec "${HERE}/usr/bin/hangiee" "$@"
+          EOF
+          chmod +x "${APPDIR}/AppRun"
+
+          curl -fsSL -o dist/appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x dist/appimagetool-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 \
+            ./dist/appimagetool-x86_64.AppImage "${APPDIR}" "dist/hangiee-${TAG}-linux-x86_64.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/hangiee-*-linux-x86_64.tar.gz
+            dist/hangiee-*-linux-x86_64.AppImage
+            dist/hangiee-*-starter-packs.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum hangiee-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/hangiee-*
+            release-assets/SHA256SUMS.txt
