@@ -1,0 +1,19 @@
+[package]
+name = "charm-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+glam.workspace = true
+image.workspace = true
+log.workspace = true
+pollster.workspace = true
+rfd.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+charm-physics = { path = "../charm-physics" }
+charm-render = { path = "../charm-render" }

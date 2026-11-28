@@ -16,3 +16,4 @@ winit.workspace = true
 charm-physics = { path = "../charm-physics" }
 charm-render = { path = "../charm-render" }
 charm-platform = { path = "../charm-platform" }
+charm-studio = { path = "../charm-studio" }

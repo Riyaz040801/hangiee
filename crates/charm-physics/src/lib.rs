@@ -192,6 +192,48 @@ impl CharmPhysics {
         self.set_anchor(clamped);
     }
 
+    /// Updates the local offset from charm center to its keyring/hook point and wakes physics.
+    pub fn set_charm_hook_offset(&mut self, hook_offset: Vec2) {
+        if (self.config.charm_hook_offset - hook_offset).length_squared() < 1e-4 {
+            return;
+        }
+        self.config.charm_hook_offset = hook_offset;
+        self.wake();
+    }
+
+    /// Updates the number of chain segments dynamically while preserving existing chain motion.
+    pub fn set_link_count(&mut self, link_count: usize) {
+        let link_count = link_count.clamp(1, 48);
+        if link_count == self.config.link_count {
+            return;
+        }
+        let target_nodes = link_count + 1;
+        if target_nodes > self.nodes.len() {
+            while self.nodes.len() < target_nodes {
+                let tail = *self.nodes.last().expect("chain always has nodes");
+                let prev_tail = *self.prev_nodes.last().expect("chain always has prev_nodes");
+                let offset = Vec2::new(0.0, self.config.link_length);
+                self.nodes.push(tail + offset);
+                self.prev_nodes.push(prev_tail + offset);
+            }
+        } else {
+            self.nodes.truncate(target_nodes);
+            self.prev_nodes.truncate(target_nodes);
+        }
+        self.config.link_count = link_count;
+        self.wake();
+    }
+
+    /// Updates the rest length of each chain segment and wakes physics.
+    pub fn set_link_length(&mut self, link_length: f32) {
+        let link_length = link_length.clamp(2.0, 64.0);
+        if (self.config.link_length - link_length).abs() < 1e-3 {
+            return;
+        }
+        self.config.link_length = link_length;
+        self.wake();
+    }
+
     /// Moves the top anchor point and wakes the simulation without injecting a velocity spike.
     pub fn set_anchor(&mut self, mut anchor: Vec2) {
         anchor.x = clamp_anchor_x(anchor.x, self.config.anchor_x_bounds);
@@ -611,5 +653,18 @@ mod tests {
         // Swinging right (+x) should keep charm center below & to the right of hook.
         assert!(physics.angle() < 0.0);
         assert!(physics.charm_center().x >= physics.hook_pos().x);
+    }
+
+    #[test]
+    fn dynamic_link_count_and_hook_offset_preserve_valid_chain() {
+        let mut physics = CharmPhysics::new(PhysicsConfig::default());
+        physics.set_link_count(14);
+        assert_eq!(physics.nodes().len(), 15);
+        physics.step(1.0 / 60.0);
+
+        physics.set_link_count(4);
+        assert_eq!(physics.nodes().len(), 5);
+        physics.set_charm_hook_offset(Vec2::new(10.0, -20.0));
+        assert!(!physics.is_settled());
     }
 }

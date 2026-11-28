@@ -1,11 +1,12 @@
 //! Hangiee desktop overlay entry point: transparent overlay, click-through hit testing,
-//! Idle Sleep (0 FPS when settled), and system tray controls.
+//! Idle Sleep (0 FPS when settled), system tray controls, and on-demand Customizer Studio.
 
 use charm_physics::{CharmPhysics, GrabTarget, PhysicsConfig};
 use charm_platform::{
     OverlayClickThrough, PointerTracker, configure_overlay_window, overlay_window_attributes,
 };
-use charm_render::{CharmHitMask, CharmRenderer, generate_starter_evil_eye_charm};
+use charm_render::{CharmAppearance, CharmHitMask, CharmRenderer};
+use charm_studio::StudioWindow;
 use glam::Vec2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +18,6 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-const CHARM_DISPLAY_SIZE: Vec2 = Vec2::new(96.0, 96.0);
 const ANCHOR_EDGE_MARGIN: f32 = 24.0;
 const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const IDLE_HOVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -25,10 +25,12 @@ const IDLE_HOVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[derive(Debug)]
 enum AppEvent {
     TrayMenu(MenuEvent),
+    WakeStudio,
 }
 
 struct TrayState {
     _tray: TrayIcon,
+    studio_id: MenuId,
     pause_item: MenuItem,
     pause_id: MenuId,
     reload_id: MenuId,
@@ -39,10 +41,12 @@ struct HangieeApp {
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<CharmRenderer>,
+    appearance: CharmAppearance,
     hit_mask: CharmHitMask,
     physics: CharmPhysics,
     click_through: OverlayClickThrough,
     pointer_tracker: PointerTracker,
+    studio: Option<StudioWindow>,
     tray: Option<TrayState>,
     paused: bool,
     last_tick: Instant,
@@ -54,18 +58,24 @@ struct HangieeApp {
 
 impl HangieeApp {
     fn new(proxy: EventLoopProxy<AppEvent>) -> Self {
-        let charm_img = generate_starter_evil_eye_charm();
-        let hit_mask = CharmHitMask::from_image(&charm_img, CHARM_DISPLAY_SIZE);
-        let physics = CharmPhysics::new(PhysicsConfig::default());
+        let appearance = CharmAppearance::default();
+        let hit_mask = CharmHitMask::from_appearance(&appearance);
+        let physics = CharmPhysics::new(PhysicsConfig {
+            link_count: appearance.chain_links,
+            charm_hook_offset: appearance.charm_hook_offset(),
+            ..Default::default()
+        });
 
         Self {
             proxy,
             window: None,
             renderer: None,
+            appearance,
             hit_mask,
             physics,
             click_through: OverlayClickThrough::new(),
             pointer_tracker: PointerTracker::new(),
+            studio: None,
             tray: None,
             paused: false,
             last_tick: Instant::now(),
@@ -81,14 +91,18 @@ impl HangieeApp {
             return;
         }
         let menu = Menu::new();
+        let studio_item = MenuItem::new("Open Studio...", true, None);
         let pause_item = MenuItem::new("Pause", true, None);
         let reload_item = MenuItem::new("Reload", true, None);
         let quit_item = MenuItem::new("Quit", true, None);
+        let studio_id = studio_item.id().clone();
         let pause_id = pause_item.id().clone();
         let reload_id = reload_item.id().clone();
         let quit_id = quit_item.id().clone();
 
         if let Err(err) = menu.append_items(&[
+            &studio_item,
+            &PredefinedMenuItem::separator(),
             &pause_item,
             &reload_item,
             &PredefinedMenuItem::separator(),
@@ -112,6 +126,7 @@ impl HangieeApp {
                 })));
                 self.tray = Some(TrayState {
                     _tray: tray,
+                    studio_id,
                     pause_item,
                     pause_id,
                     reload_id,
@@ -121,6 +136,39 @@ impl HangieeApp {
             Err(err) => {
                 log::warn!("failed to create system tray icon: {err}");
             }
+        }
+    }
+
+    fn open_studio(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(studio) = &self.studio {
+            studio.bring_to_front();
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let wake_cb = Arc::new(move || {
+            let _ = proxy.send_event(AppEvent::WakeStudio);
+        });
+        match StudioWindow::open(event_loop, &self.appearance, wake_cb) {
+            Ok(studio) => {
+                self.studio = Some(studio);
+            }
+            Err(err) => {
+                log::error!("failed to open Customization Studio: {err}");
+            }
+        }
+    }
+
+    fn sync_overlay_after_studio_edit(&mut self, textures_changed: bool) {
+        if textures_changed && let Some(renderer) = &mut self.renderer {
+            renderer.sync_textures(&self.appearance);
+        }
+        self.hit_mask = CharmHitMask::from_appearance(&self.appearance);
+        self.physics.set_link_count(self.appearance.chain_links);
+        self.physics
+            .set_charm_hook_offset(self.appearance.charm_hook_offset());
+        self.needs_initial_draw = true;
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 
@@ -195,7 +243,10 @@ impl HangieeApp {
             return;
         };
         if event.id == tray.quit_id {
+            self.studio = None;
             event_loop.exit();
+        } else if event.id == tray.studio_id {
+            self.open_studio(event_loop);
         } else if event.id == tray.pause_id {
             self.paused = !self.paused;
             tray.pause_item
@@ -265,8 +316,7 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
         configure_overlay_window(&window);
         self.click_through.set_hittest(&window, false);
 
-        let charm_img = generate_starter_evil_eye_charm();
-        match CharmRenderer::new(window.clone(), &charm_img) {
+        match CharmRenderer::new(window.clone(), &self.appearance) {
             Ok(renderer) => {
                 self.renderer = Some(renderer);
             }
@@ -284,17 +334,49 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::TrayMenu(menu_event) => self.handle_tray_menu(menu_event, event_loop),
+            AppEvent::WakeStudio => {
+                if let Some(studio) = &self.studio {
+                    studio.request_redraw();
+                }
+            }
         }
     }
 
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self
+            .studio
+            .as_ref()
+            .is_some_and(|s| s.window_id() == window_id)
+        {
+            let outcome = self
+                .studio
+                .as_mut()
+                .expect("studio verified present")
+                .handle_event(&event, &mut self.appearance);
+            if outcome.appearance_changed || outcome.textures_changed {
+                self.sync_overlay_after_studio_edit(outcome.textures_changed);
+            }
+            if outcome.should_close {
+                // Unload egui and GPU resources completely when the Studio window closes.
+                self.studio = None;
+            }
+            return;
+        }
+
+        if !self.window.as_ref().is_some_and(|w| w.id() == window_id) {
+            return;
+        }
+
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.studio = None;
+                event_loop.exit();
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(scale) = self.window.as_ref().map(|w| w.scale_factor() as f32) {
                     self.handle_viewport_change(new_size.width, new_size.height, scale);
@@ -322,6 +404,22 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                     let logical = Vec2::new(position.x as f32 / scale, position.y as f32 / scale);
                     self.cursor_updated_this_frame = true;
                     self.process_cursor_sample(logical);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if !self.paused => {
+                let cursor = self.last_cursor.or_else(|| {
+                    self.window
+                        .as_ref()
+                        .and_then(|w| self.pointer_tracker.query(w).map(|s| s.pos))
+                });
+                if let Some(pos) = cursor
+                    && self.hit_mask.hit_test(pos, &self.physics)
+                {
+                    self.open_studio(event_loop);
                 }
             }
             WindowEvent::MouseInput {
@@ -362,7 +460,7 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                     return;
                 }
                 if let Some(renderer) = &mut self.renderer
-                    && renderer.render(&self.physics, self.hit_mask.logical_size())
+                    && renderer.render(&self.physics, &self.appearance)
                 {
                     self.needs_initial_draw = false;
                 }
@@ -372,9 +470,21 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let mut studio_outcome = charm_studio::StudioOutcome::default();
+        if let Some(studio) = &mut self.studio {
+            studio_outcome = studio.poll_background(&mut self.appearance);
+        }
+        if studio_outcome.appearance_changed || studio_outcome.textures_changed {
+            self.sync_overlay_after_studio_edit(studio_outcome.textures_changed);
+        }
+        let studio_deadline = self.studio.as_ref().and_then(|s| s.next_repaint_deadline());
+
         if self.paused {
             self.cursor_updated_this_frame = false;
-            event_loop.set_control_flow(ControlFlow::Wait);
+            match studio_deadline {
+                Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+                None => event_loop.set_control_flow(ControlFlow::Wait),
+            }
             return;
         }
 
@@ -386,15 +496,21 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
         self.last_tick = now;
 
         let active = self.physics.step(dt);
-        if active || self.needs_initial_draw {
+        let overlay_deadline = if active || self.needs_initial_draw {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + ACTIVE_FRAME_INTERVAL));
+            now + ACTIVE_FRAME_INTERVAL
         } else {
             // Idle Sleep: 0 FPS GPU rendering; only lightly poll global cursor for hover/breeze wakeups.
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + IDLE_HOVER_POLL_INTERVAL));
-        }
+            now + IDLE_HOVER_POLL_INTERVAL
+        };
+
+        let next_wake = match studio_deadline {
+            Some(sd) => sd.min(overlay_deadline),
+            None => overlay_deadline,
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
 }
 
