@@ -8,20 +8,22 @@ mod sfx;
 
 use charm_packs::{
     CharmProfileEntry, LoadedCharmPack, ModuleCommand, ModuleRegistry, ProfilesStore, TriggerEvent,
-    discover_packs_in_dir, install_pack_into_dir, load_pack, user_packs_dir,
+    discover_packs_in_dir, install_pack_into_dir, load_pack, save_charm_to_library_dir,
+    user_packs_dir,
 };
 use charm_physics::{AnchorMode, CharmPhysics, GrabTarget, PhysicsConfig};
 use charm_platform::{
-    MonitorRect, OverlayClickThrough, PointerTracker, configure_overlay_window,
-    is_autostart_enabled, overlay_window_attributes, set_autostart_enabled,
+    MonitorRect, OverlayClickThrough, PointerTracker, SingleInstanceGuard, bring_window_to_front,
+    configure_overlay_window, is_autostart_enabled, overlay_window_attributes,
+    set_autostart_enabled,
 };
 use charm_render::{
-    ChainStyle, CharmAppearance, CharmHitMask, CharmRenderer, generate_starter_evil_eye_charm,
-    suggest_anchor_point,
+    ChainStyle, CharmAppearance, CharmHitMask, CharmRenderer, ClaspStyle, FrameStatus,
+    generate_starter_evil_eye_charm, suggest_anchor_point,
 };
 use charm_studio::{
     ImportTarget, StudioCharmSummary, StudioCommand, StudioOutcome, StudioPackSummary,
-    StudioProfileSummary, StudioWindow, StudioWorkspaceState, load_png_rgba,
+    StudioProfileSummary, StudioWindow, StudioWorkspaceState, app_logo_rgba, load_png_rgba,
 };
 use glam::Vec2;
 use sfx::ClinkAudio;
@@ -40,15 +42,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowId};
 
 const ANCHOR_EDGE_MARGIN: f32 = 24.0;
-const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_millis(16);
-const IDLE_HOVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_micros(8333);
+const IDLE_HOVER_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const FULLSCREEN_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const SFX_COOLDOWN: Duration = Duration::from_millis(380);
+const PROFILE_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 enum AppEvent {
     TrayMenu(MenuEvent),
     WakeStudio,
+    ActivateExisting,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +90,7 @@ struct CharmRuntime {
     monitor_index: usize,
     charm_image_path: Option<PathBuf>,
     custom_segment_path: Option<PathBuf>,
+    custom_clasp_path: Option<PathBuf>,
     appearance: CharmAppearance,
     hit_mask: CharmHitMask,
     physics: CharmPhysics,
@@ -104,6 +109,17 @@ struct MonitorOverlay {
     last_cursor_time: Instant,
     cursor_updated_this_frame: bool,
     needs_draw: bool,
+    awaiting_redraw: bool,
+    surface_retry_count: u8,
+}
+
+impl MonitorOverlay {
+    fn request_redraw(&mut self) {
+        if !self.awaiting_redraw {
+            self.awaiting_redraw = true;
+            self.window.request_redraw();
+        }
+    }
 }
 
 struct TrayState {
@@ -140,6 +156,9 @@ struct HangieeApp {
     modules: ModuleRegistry,
     last_fullscreen_check: Instant,
     last_tick: Instant,
+    next_overlay_frame: Instant,
+    studio_wake_pending: bool,
+    profile_dirty_since: Option<Instant>,
 }
 
 impl HangieeApp {
@@ -168,6 +187,15 @@ impl HangieeApp {
             modules: ModuleRegistry::new(),
             last_fullscreen_check: Instant::now() - FULLSCREEN_POLL_INTERVAL,
             last_tick: Instant::now(),
+            next_overlay_frame: Instant::now(),
+            studio_wake_pending: false,
+            profile_dirty_since: None,
+        }
+    }
+
+    fn mark_profile_dirty(&mut self) {
+        if self.profile_dirty_since.is_none() {
+            self.profile_dirty_since = Some(Instant::now());
         }
     }
 
@@ -258,6 +286,11 @@ impl HangieeApp {
             .as_deref()
             .and_then(|p| load_png_rgba(p, 4096).ok())
             .map(Arc::new);
+        let custom_clasp_image = entry
+            .custom_clasp_path
+            .as_deref()
+            .and_then(|p| load_png_rgba(p, 4096).ok())
+            .map(Arc::new);
 
         let appearance = CharmAppearance {
             charm_image,
@@ -267,11 +300,15 @@ impl HangieeApp {
             sheen: entry.sheen,
             chain_style: entry.chain_style,
             chain_links: entry.chain_links,
+            chain_length_scale: entry.chain_length_scale,
             chain_thickness: entry.chain_thickness,
             chain_color: entry.chain_color,
             clasp_style: entry.clasp_style,
             custom_segment_image,
             tint_custom_segment: entry.tint_custom_segment,
+            custom_clasp_image,
+            tint_custom_clasp: entry.tint_custom_clasp,
+            clasp_anchor_point: Vec2::new(entry.clasp_anchor_point[0], entry.clasp_anchor_point[1]),
         };
         let hit_mask = CharmHitMask::from_appearance(&appearance);
 
@@ -287,6 +324,7 @@ impl HangieeApp {
             anchor_x_bounds: Some((min_bounds.x, max_bounds.x)),
             anchor_y_bounds: Some((min_bounds.y, max_bounds.y)),
             link_count: appearance.chain_links,
+            link_length: appearance.effective_link_length(),
             charm_hook_offset: appearance.charm_hook_offset(),
             charm_mass: entry.mass,
             damping: entry.damping,
@@ -305,6 +343,7 @@ impl HangieeApp {
             monitor_index,
             charm_image_path: entry.charm_image_path.clone(),
             custom_segment_path: entry.custom_segment_path.clone(),
+            custom_clasp_path: entry.custom_clasp_path.clone(),
             appearance,
             hit_mask,
             physics,
@@ -348,11 +387,18 @@ impl HangieeApp {
                     sheen: c.appearance.sheen,
                     chain_style: c.appearance.chain_style,
                     chain_links: c.appearance.chain_links,
+                    chain_length_scale: c.appearance.chain_length_scale,
                     chain_thickness: c.appearance.chain_thickness,
                     chain_color: c.appearance.chain_color,
                     clasp_style: c.appearance.clasp_style,
                     custom_segment_path: c.custom_segment_path.clone(),
                     tint_custom_segment: c.appearance.tint_custom_segment,
+                    custom_clasp_path: c.custom_clasp_path.clone(),
+                    tint_custom_clasp: c.appearance.tint_custom_clasp,
+                    clasp_anchor_point: [
+                        c.appearance.clasp_anchor_point.x,
+                        c.appearance.clasp_anchor_point.y,
+                    ],
                     sfx_enabled: c.sfx_enabled,
                     mass: c.physics.config().charm_mass,
                     damping: c.physics.config().damping,
@@ -362,6 +408,7 @@ impl HangieeApp {
             })
             .collect();
         self.store.active_profile_mut().charms = entries;
+        self.profile_dirty_since = None;
         if let Some(path) = &self.profiles_path
             && let Err(err) = self.store.save_to_path(path)
         {
@@ -370,19 +417,16 @@ impl HangieeApp {
     }
 
     fn reconcile_monitor_overlays(&mut self, event_loop: &ActiveEventLoop) {
-        let needed: Vec<usize> = {
-            let mut set = std::collections::BTreeSet::new();
-            for c in &self.charms {
-                if c.monitor_index < self.monitors.len() {
-                    set.insert(c.monitor_index);
-                }
-            }
-            set.into_iter().collect()
-        };
+        let mon_count = self.monitors.len();
+        self.overlays.retain(|&idx, _| idx < mon_count);
+        let mut shared_gpu = self
+            .overlays
+            .values()
+            .next()
+            .map(|o| o.renderer.gpu_context());
 
-        self.overlays.retain(|idx, _| needed.contains(idx));
-
-        for mon_idx in needed {
+        for mon_idx in 0..mon_count {
+            let mut newly_created = false;
             if !self.overlays.contains_key(&mon_idx) {
                 let mon = &self.monitors[mon_idx];
                 let attrs = overlay_window_attributes(
@@ -400,7 +444,6 @@ impl HangieeApp {
                 configure_overlay_window(&window);
                 let mut click_through = OverlayClickThrough::new();
                 click_through.set_hittest(&window, false);
-                window.set_visible(!self.paused);
 
                 let first_app = self
                     .charms
@@ -408,14 +451,20 @@ impl HangieeApp {
                     .find(|c| c.monitor_index == mon_idx)
                     .map(|c| c.appearance.clone())
                     .unwrap_or_default();
-                let renderer = match CharmRenderer::new(window.clone(), &first_app) {
+                let renderer = match CharmRenderer::new_with_shared(
+                    window.clone(),
+                    &first_app,
+                    shared_gpu.as_ref(),
+                ) {
                     Ok(r) => r,
                     Err(err) => {
                         log::error!("failed to init renderer for monitor {mon_idx}: {err}");
                         continue;
                     }
                 };
-                window.request_redraw();
+                if shared_gpu.is_none() {
+                    shared_gpu = Some(renderer.gpu_context());
+                }
                 self.overlays.insert(
                     mon_idx,
                     MonitorOverlay {
@@ -427,10 +476,14 @@ impl HangieeApp {
                         last_cursor_time: Instant::now(),
                         cursor_updated_this_frame: false,
                         needs_draw: true,
+                        awaiting_redraw: false,
+                        surface_retry_count: 0,
                     },
                 );
+                newly_created = true;
             }
 
+            let has_charms = self.charms.iter().any(|c| c.monitor_index == mon_idx);
             if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
                 let mut active_ids = Vec::new();
                 for c in self.charms.iter().filter(|c| c.monitor_index == mon_idx) {
@@ -442,8 +495,26 @@ impl HangieeApp {
                     active_ids.push(c.runtime_id);
                 }
                 overlay.renderer.prune_charms(&active_ids);
-                overlay.needs_draw = true;
-                overlay.window.request_redraw();
+
+                if newly_created {
+                    // Present the first transparent frame before revealing the HWND so Windows DWM
+                    // never flashes an uninitialized white client background.
+                    let items: Vec<(u64, &CharmPhysics, &CharmAppearance)> = self
+                        .charms
+                        .iter()
+                        .filter(|c| c.monitor_index == mon_idx)
+                        .map(|c| (c.runtime_id, &c.physics, &c.appearance))
+                        .collect();
+                    let status = overlay.renderer.render_many_status(&items);
+                    overlay.needs_draw = has_charms || status == FrameStatus::RetryNeeded;
+                    overlay.window.set_visible(!self.paused);
+                    if overlay.needs_draw && !self.paused {
+                        overlay.request_redraw();
+                    }
+                } else if has_charms {
+                    overlay.needs_draw = true;
+                    overlay.request_redraw();
+                }
             }
         }
     }
@@ -606,8 +677,9 @@ impl HangieeApp {
     fn open_studio(&mut self, event_loop: &ActiveEventLoop) {
         self.refresh_monitors(event_loop);
         self.available_packs = discover_all_packs();
-        if let Some(studio) = &self.studio {
+        if let Some(studio) = &mut self.studio {
             studio.bring_to_front();
+            bring_window_to_front(studio.window());
             return;
         }
         let proxy = self.proxy.clone();
@@ -620,8 +692,14 @@ impl HangieeApp {
             .get(idx)
             .map(|c| c.appearance.clone())
             .unwrap_or_default();
-        match StudioWindow::open(event_loop, &app, wake_cb) {
+        let shared_gpu = self
+            .overlays
+            .values()
+            .next()
+            .map(|o| o.renderer.gpu_context());
+        match StudioWindow::open_with_gpu(event_loop, &app, wake_cb, shared_gpu.as_ref()) {
             Ok(studio) => {
+                bring_window_to_front(studio.window());
                 self.studio = Some(studio);
             }
             Err(err) => {
@@ -686,6 +764,11 @@ impl HangieeApp {
                                     charm.appearance.chain_style = ChainStyle::CustomSegment;
                                     charm.custom_segment_path = Some(path.clone());
                                 }
+                                ImportTarget::CustomClaspPng => {
+                                    charm.appearance.custom_clasp_image = Some(arc);
+                                    charm.appearance.clasp_style = ClaspStyle::CustomImage;
+                                    charm.custom_clasp_path = Some(path.clone());
+                                }
                                 ImportTarget::CharmPack => unreachable!(),
                             }
                             charm.hit_mask = CharmHitMask::from_appearance(&charm.appearance);
@@ -697,7 +780,7 @@ impl HangieeApp {
                                     .renderer
                                     .sync_charm_textures(charm.runtime_id, &charm.appearance);
                                 overlay.needs_draw = true;
-                                overlay.window.request_redraw();
+                                overlay.request_redraw();
                             }
                             dirty_profile = true;
                             let sel_id = self.charms.get(self.selected_charm).map(|c| c.runtime_id);
@@ -739,9 +822,16 @@ impl HangieeApp {
                 charm.custom_segment_path = new_link_path;
                 dirty_profile = true;
             }
+            if let Some(new_clasp_path) = outcome.imported_clasp_path {
+                charm.custom_clasp_path = new_clasp_path;
+                dirty_profile = true;
+            }
             if outcome.appearance_changed || outcome.textures_changed {
                 charm.hit_mask = CharmHitMask::from_appearance(&charm.appearance);
                 charm.physics.set_link_count(charm.appearance.chain_links);
+                charm
+                    .physics
+                    .set_link_length(charm.appearance.effective_link_length());
                 charm
                     .physics
                     .set_charm_hook_offset(charm.appearance.charm_hook_offset());
@@ -754,7 +844,7 @@ impl HangieeApp {
                 }
                 if let Some(overlay) = self.overlays.get_mut(&charm.monitor_index) {
                     overlay.needs_draw = true;
-                    overlay.window.request_redraw();
+                    overlay.request_redraw();
                 }
                 dirty_profile = true;
             }
@@ -873,11 +963,18 @@ impl HangieeApp {
                             sheen: src.appearance.sheen,
                             chain_style: src.appearance.chain_style,
                             chain_links: src.appearance.chain_links,
+                            chain_length_scale: src.appearance.chain_length_scale,
                             chain_thickness: src.appearance.chain_thickness,
                             chain_color: src.appearance.chain_color,
                             clasp_style: src.appearance.clasp_style,
                             custom_segment_path: src.custom_segment_path.clone(),
                             tint_custom_segment: src.appearance.tint_custom_segment,
+                            custom_clasp_path: src.custom_clasp_path.clone(),
+                            tint_custom_clasp: src.appearance.tint_custom_clasp,
+                            clasp_anchor_point: [
+                                src.appearance.clasp_anchor_point.x,
+                                src.appearance.clasp_anchor_point.y,
+                            ],
                             sfx_enabled: src.sfx_enabled,
                             mass: src.physics.config().charm_mass,
                             damping: src.physics.config().damping,
@@ -920,32 +1017,12 @@ impl HangieeApp {
                         }
                     }
                 }
-                StudioCommand::SetSelectedMonitor(new_mon) => {
-                    if new_mon < self.monitors.len()
-                        && let Some(c) = self.charms.get_mut(sel_idx)
-                    {
-                        c.configured_monitor_index = new_mon;
-                        c.monitor_index = new_mon;
-                        let mon_sz = self.monitors[new_mon].logical_size();
-                        c.physics.set_anchor_bounds(
-                            Vec2::new(ANCHOR_EDGE_MARGIN, 0.0),
-                            Vec2::new(
-                                (mon_sz.x - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN),
-                                (mon_sz.y - 40.0).max(40.0),
-                            ),
-                        );
-                        c.physics.reset();
-                        c.configured_anchor = [c.physics.anchor().x, c.physics.anchor().y];
-                        rebuild_overlays = true;
-                        dirty_profile = true;
-                    }
-                }
                 StudioCommand::SetSelectedAnchorMode(mode) => {
                     if let Some(c) = self.charms.get_mut(sel_idx) {
                         c.physics.set_anchor_mode(mode);
                         if let Some(overlay) = self.overlays.get_mut(&c.monitor_index) {
                             overlay.needs_draw = true;
-                            overlay.window.request_redraw();
+                            overlay.request_redraw();
                         }
                         dirty_profile = true;
                     }
@@ -1035,6 +1112,47 @@ impl HangieeApp {
                         }
                     }
                 }
+                StudioCommand::SaveSelectedToLibrary(target_runtime_id, name) => {
+                    if let Some(charm) = self
+                        .charms
+                        .iter()
+                        .find(|c| c.runtime_id == target_runtime_id)
+                    {
+                        match user_packs_dir() {
+                            Some(dir) => match save_charm_to_library_dir(
+                                &dir,
+                                &name,
+                                &charm.appearance,
+                                charm.physics.config(),
+                                charm.sfx_enabled,
+                            ) {
+                                Ok(saved) => {
+                                    self.available_packs = discover_all_packs();
+                                    if let Some(studio) = &mut self.studio {
+                                        studio.set_status(format!(
+                                            "Saved '{}' to Charm Library ({} charms available).",
+                                            saved.manifest.name,
+                                            self.available_packs.len()
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(studio) = &mut self.studio {
+                                        studio.set_status(format!(
+                                            "Failed to save to Library: {err}"
+                                        ));
+                                    }
+                                }
+                            },
+                            None => {
+                                if let Some(studio) = &mut self.studio {
+                                    studio
+                                        .set_status("Unable to locate user Charm Library folder.");
+                                }
+                            }
+                        }
+                    }
+                }
                 StudioCommand::RefreshPacks => {
                     self.available_packs = discover_all_packs();
                     if let Some(studio) = &mut self.studio {
@@ -1062,52 +1180,229 @@ impl HangieeApp {
             self.update_tray_checkmarks();
         }
         if dirty_profile {
-            self.sync_active_profile_and_save();
+            self.mark_profile_dirty();
         }
     }
 
-    fn process_cursor_sample_for_monitor(&mut self, mon_idx: usize, logical: Vec2) {
-        let Some(overlay) = self.overlays.get_mut(&mon_idx) else {
+    fn local_to_physical(&self, mon_idx: usize, logical: Vec2) -> Option<(i32, i32)> {
+        let m = self.monitors.get(mon_idx)?;
+        let scale = m.scale_factor.max(0.5);
+        Some((
+            m.position.x + (logical.x * scale).round() as i32,
+            m.position.y + (logical.y * scale).round() as i32,
+        ))
+    }
+
+    fn monitor_at_physical_point(&self, px: i32, py: i32) -> Option<(usize, Vec2)> {
+        for (idx, m) in self.monitors.iter().enumerate() {
+            let r = m.rect();
+            if px >= r.x && px < r.x + r.width as i32 && py >= r.y && py < r.y + r.height as i32 {
+                let scale = m.scale_factor.max(0.5);
+                return Some((
+                    idx,
+                    Vec2::new((px - r.x) as f32 / scale, (py - r.y) as f32 / scale),
+                ));
+            }
+        }
+        None
+    }
+
+    fn transfer_charm_to_monitor(
+        &mut self,
+        charm_idx: usize,
+        target_mon: usize,
+        target_local: Vec2,
+        grab_target: GrabTarget,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let Some(old_mon) = self.charms.get(charm_idx).map(|c| c.monitor_index) else {
             return;
         };
-        let now = Instant::now();
-        let dt = (now - overlay.last_cursor_time)
-            .as_secs_f32()
-            .max(1.0 / 1000.0);
-        overlay.last_cursor_time = now;
-
-        let grabbed_idx = self
-            .charms
-            .iter()
-            .position(|c| c.monitor_index == mon_idx && c.physics.is_grabbed());
-
-        if let Some(idx) = grabbed_idx {
-            self.charms[idx].physics.move_grab(logical, dt);
-            overlay.click_through.set_hittest(&overlay.window, true);
-        } else if !self.paused && !overlay.fullscreen_hidden {
-            let mut any_hit = false;
-            for c in self
-                .charms
-                .iter_mut()
-                .filter(|c| c.monitor_index == mon_idx)
-            {
-                if c.hit_mask.hit_test(logical, &c.physics) {
-                    any_hit = true;
-                }
-                if let Some(prev) = overlay.last_cursor {
-                    c.physics.apply_breeze(logical, logical - prev, dt);
-                }
-            }
-            overlay.click_through.set_hittest(&overlay.window, any_hit);
+        if old_mon == target_mon || target_mon >= self.monitors.len() {
+            return;
         }
-        overlay.last_cursor = Some(logical);
+        let mon_logical = self.monitors[target_mon].logical_size();
+        let min_bounds = Vec2::new(ANCHOR_EDGE_MARGIN, 0.0);
+        let max_bounds = Vec2::new(
+            (mon_logical.x - ANCHOR_EDGE_MARGIN).max(ANCHOR_EDGE_MARGIN),
+            (mon_logical.y - 40.0).max(40.0),
+        );
+
+        if let Some(c) = self.charms.get_mut(charm_idx) {
+            c.monitor_index = target_mon;
+            c.configured_monitor_index = target_mon;
+            c.physics.set_anchor_bounds(min_bounds, max_bounds);
+
+            let chain_span = c.appearance.chain_links as f32 * c.physics.config().link_length;
+            let desired_anchor = match grab_target {
+                GrabTarget::Anchor => target_local,
+                GrabTarget::Charm => {
+                    Vec2::new(target_local.x, (target_local.y - chain_span).max(0.0))
+                }
+            };
+            c.physics.set_anchor(desired_anchor);
+            c.physics.reset();
+            c.physics.begin_grab(target_local, grab_target);
+            let a = c.physics.anchor();
+            c.configured_anchor = [a.x, a.y];
+        }
+
+        if let Some(old_overlay) = self.overlays.get_mut(&old_mon) {
+            old_overlay
+                .click_through
+                .set_hittest(&old_overlay.window, false);
+            old_overlay.last_cursor = None;
+            // Clear the previous monitor's swapchain immediately so no ghost frame lingers while
+            // active dragging continues on the destination monitor.
+            let ok = old_overlay.renderer.render_many(&[]);
+            old_overlay.needs_draw = !ok;
+            if !ok {
+                old_overlay.request_redraw();
+            }
+        }
+        self.reconcile_monitor_overlays(event_loop);
+        if let (Some(c), Some(new_overlay)) = (
+            self.charms.get(charm_idx),
+            self.overlays.get_mut(&target_mon),
+        ) {
+            if !new_overlay.renderer.has_charm_textures(c.runtime_id) {
+                new_overlay
+                    .renderer
+                    .sync_charm_textures(c.runtime_id, &c.appearance);
+            }
+            new_overlay
+                .click_through
+                .set_hittest(&new_overlay.window, true);
+            new_overlay.last_cursor = Some(target_local);
+            let ok = new_overlay
+                .renderer
+                .render_many(&[(c.runtime_id, &c.physics, &c.appearance)]);
+            new_overlay.needs_draw = !ok;
+            if !ok {
+                new_overlay.request_redraw();
+            }
+        }
+        self.mark_profile_dirty();
     }
 
-    fn update_pointers_from_os(&mut self) {
+    fn process_cursor_sample_for_monitor(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mon_idx: usize,
+        logical: Vec2,
+    ) {
+        let now = Instant::now();
+        let dt = {
+            let Some(overlay) = self.overlays.get_mut(&mon_idx) else {
+                return;
+            };
+            let dt = (now - overlay.last_cursor_time)
+                .as_secs_f32()
+                .max(1.0 / 1000.0);
+            overlay.last_cursor_time = now;
+            dt
+        };
+
+        // Any active grab continues smoothly even when Windows keeps routing CursorMoved to the
+        // origin monitor where LeftButton was pressed after crossing to another screen.
+        let grabbed_idx = self.charms.iter().position(|c| c.physics.is_grabbed());
+
+        if let Some(idx) = grabbed_idx {
+            let charm_mon = self.charms[idx].monitor_index;
+            let (mapped_mon, mapped_local) = if let Some((px, py)) =
+                self.local_to_physical(mon_idx, logical)
+                && let Some((cur_mon, cur_local)) = self.monitor_at_physical_point(px, py)
+            {
+                if cur_mon != charm_mon
+                    && let Some(grab_target) = self.charms[idx].physics.grab_target()
+                {
+                    let old_r = self.monitors[charm_mon].rect();
+                    let dx_out = if px < old_r.x {
+                        (old_r.x - px) as f32
+                    } else if px >= old_r.x + old_r.width as i32 {
+                        (px - (old_r.x + old_r.width as i32 - 1)) as f32
+                    } else {
+                        0.0
+                    };
+                    let dy_out = if py < old_r.y {
+                        (old_r.y - py) as f32
+                    } else if py >= old_r.y + old_r.height as i32 {
+                        (py - (old_r.y + old_r.height as i32 - 1)) as f32
+                    } else {
+                        0.0
+                    };
+                    let dist_outside_logical =
+                        dx_out.max(dy_out) / self.monitors[charm_mon].scale_factor.max(0.5);
+                    let transfer = match grab_target {
+                        GrabTarget::Anchor => true,
+                        GrabTarget::Charm => dist_outside_logical >= 42.0,
+                    };
+                    if transfer {
+                        self.transfer_charm_to_monitor(
+                            idx,
+                            cur_mon,
+                            cur_local,
+                            grab_target,
+                            event_loop,
+                        );
+                        return;
+                    }
+                }
+                if cur_mon == charm_mon {
+                    (charm_mon, cur_local)
+                } else {
+                    let c_mon = &self.monitors[charm_mon];
+                    let scale = c_mon.scale_factor.max(0.5);
+                    (
+                        charm_mon,
+                        Vec2::new(
+                            (px - c_mon.position.x) as f32 / scale,
+                            (py - c_mon.position.y) as f32 / scale,
+                        ),
+                    )
+                }
+            } else {
+                (charm_mon, logical)
+            };
+
+            self.charms[idx].physics.move_grab(mapped_local, dt);
+            if let Some(overlay) = self.overlays.get_mut(&mapped_mon) {
+                overlay.click_through.set_hittest(&overlay.window, true);
+                overlay.needs_draw = true;
+                overlay.last_cursor = Some(mapped_local);
+            }
+            return;
+        }
+
+        if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+            if !self.paused && !overlay.fullscreen_hidden {
+                let mut any_hit = false;
+                for c in self
+                    .charms
+                    .iter_mut()
+                    .filter(|c| c.monitor_index == mon_idx)
+                {
+                    if c.hit_mask.hit_test(logical, &c.physics) {
+                        any_hit = true;
+                    }
+                    if let Some(prev) = overlay.last_cursor {
+                        c.physics.apply_breeze(logical, logical - prev, dt);
+                    }
+                }
+                overlay.click_through.set_hittest(&overlay.window, any_hit);
+            }
+            overlay.last_cursor = Some(logical);
+        }
+    }
+
+    fn update_pointers_from_os(&mut self, event_loop: &ActiveEventLoop) {
         let mon_indices: Vec<usize> = self.overlays.keys().copied().collect();
         let mut save_after_release = false;
 
         for mon_idx in mon_indices {
+            if !self.charms.iter().any(|c| c.monitor_index == mon_idx) {
+                continue;
+            }
             let (hidden, snapshot) = {
                 let Some(overlay) = self.overlays.get(&mon_idx) else {
                     continue;
@@ -1126,19 +1421,17 @@ impl HangieeApp {
             };
 
             let mut released_any = false;
-            for c in self
-                .charms
-                .iter_mut()
-                .filter(|c| c.monitor_index == mon_idx)
-            {
-                if c.physics.is_grabbed() && !snapshot.primary_button_down {
-                    c.physics.end_grab();
-                    released_any = true;
+            if !snapshot.primary_button_down {
+                for c in &mut self.charms {
+                    if c.physics.is_grabbed() {
+                        c.physics.end_grab();
+                        released_any = true;
+                    }
                 }
             }
             if released_any {
                 save_after_release = true;
-                if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                for overlay in self.overlays.values_mut() {
                     overlay.needs_draw = true;
                 }
             }
@@ -1148,12 +1441,12 @@ impl HangieeApp {
                 .get(&mon_idx)
                 .is_some_and(|o| o.cursor_updated_this_frame);
             if !skip {
-                self.process_cursor_sample_for_monitor(mon_idx, snapshot.pos);
+                self.process_cursor_sample_for_monitor(event_loop, mon_idx, snapshot.pos);
             }
         }
 
         if save_after_release {
-            self.sync_active_profile_and_save();
+            self.mark_profile_dirty();
         }
     }
 
@@ -1164,11 +1457,12 @@ impl HangieeApp {
             if !visible {
                 overlay.click_through.set_hittest(&overlay.window, false);
                 overlay.last_cursor = None;
+                overlay.awaiting_redraw = false;
             } else {
                 // Re-apply overlay window flags (e.g. X11 _NET_WM_STATE after unmap/remap).
                 configure_overlay_window(&overlay.window);
                 overlay.needs_draw = true;
-                overlay.window.request_redraw();
+                overlay.request_redraw();
                 for c in self
                     .charms
                     .iter_mut()
@@ -1189,6 +1483,7 @@ impl HangieeApp {
         charm.sfx_enabled = loaded.manifest.sound.enabled_by_default;
         charm.charm_image_path = loaded.charm_image_path.clone();
         charm.custom_segment_path = loaded.custom_segment_path.clone();
+        charm.custom_clasp_path = loaded.custom_clasp_path.clone();
         charm.appearance.charm_image = Arc::new(loaded.charm_image.clone());
         charm.appearance.anchor_point = Vec2::new(
             loaded.manifest.anchor_point.x,
@@ -1199,14 +1494,25 @@ impl HangieeApp {
         charm.appearance.sheen = loaded.manifest.visuals.sheen;
         charm.appearance.chain_style = loaded.chain_style;
         charm.appearance.chain_links = loaded.manifest.default_chain.links;
+        charm.appearance.chain_length_scale = loaded.manifest.default_chain.length_scale;
         charm.appearance.chain_thickness = loaded.manifest.default_chain.thickness;
         charm.appearance.chain_color = loaded.chain_color;
         charm.appearance.clasp_style = loaded.clasp_style;
         charm.appearance.custom_segment_image = loaded.custom_segment_image.clone().map(Arc::new);
         charm.appearance.tint_custom_segment = false;
+        charm.appearance.custom_clasp_image = loaded.custom_clasp_image.clone().map(Arc::new);
+        charm.appearance.tint_custom_clasp = false;
+        if let Some(ca) = &loaded.manifest.default_chain.clasp_anchor_point {
+            charm.appearance.clasp_anchor_point = Vec2::new(ca.x, ca.y);
+        } else {
+            charm.appearance.clasp_anchor_point = Vec2::new(0.5, 0.85);
+        }
         charm.hit_mask = CharmHitMask::from_appearance(&charm.appearance);
 
         charm.physics.set_link_count(charm.appearance.chain_links);
+        charm
+            .physics
+            .set_link_length(charm.appearance.effective_link_length());
         charm
             .physics
             .set_charm_hook_offset(charm.appearance.charm_hook_offset());
@@ -1222,7 +1528,7 @@ impl HangieeApp {
                 .renderer
                 .sync_charm_textures(charm.runtime_id, &charm.appearance);
             overlay.needs_draw = true;
-            overlay.window.request_redraw();
+            overlay.request_redraw();
         }
         self.sync_audio_usage();
     }
@@ -1478,9 +1784,15 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
         match event {
             AppEvent::TrayMenu(menu_event) => self.handle_tray_menu(menu_event, event_loop),
             AppEvent::WakeStudio => {
-                if let Some(studio) = &self.studio {
-                    studio.request_redraw();
+                self.studio_wake_pending = true;
+            }
+            AppEvent::ActivateExisting => {
+                if self.paused {
+                    self.paused = false;
+                    self.update_tray_checkmarks();
+                    self.apply_visibility();
                 }
+                self.open_studio(event_loop);
             }
         }
     }
@@ -1537,8 +1849,9 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                     overlay
                         .renderer
                         .resize(new_size.width, new_size.height, scale);
+                    overlay.surface_retry_count = 0;
                     overlay.needs_draw = true;
-                    overlay.window.request_redraw();
+                    overlay.request_redraw();
 
                     if let Some(mon) = self.monitors.get_mut(mon_idx) {
                         mon.size = new_size;
@@ -1570,7 +1883,7 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                         let scale = scale_factor as f32;
                         overlay.renderer.resize(size.width, size.height, scale);
                         overlay.needs_draw = true;
-                        overlay.window.request_redraw();
+                        overlay.request_redraw();
                         if let Some(mon) = self.monitors.get_mut(mon_idx) {
                             mon.size = size;
                             mon.scale_factor = scale;
@@ -1598,19 +1911,26 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                     }
                 }
                 if released {
-                    self.sync_active_profile_and_save();
+                    self.mark_profile_dirty();
                     if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
                         overlay.needs_draw = true;
-                        overlay.window.request_redraw();
+                        overlay.request_redraw();
                     }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                let logical = if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
                     let scale = overlay.window.scale_factor() as f32;
-                    let logical = Vec2::new(position.x as f32 / scale, position.y as f32 / scale);
                     overlay.cursor_updated_this_frame = true;
-                    self.process_cursor_sample_for_monitor(mon_idx, logical);
+                    Some(Vec2::new(
+                        position.x as f32 / scale,
+                        position.y as f32 / scale,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(logical) = logical {
+                    self.process_cursor_sample_for_monitor(event_loop, mon_idx, logical);
                 }
             }
             WindowEvent::MouseInput {
@@ -1681,32 +2001,33 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                         }
                         if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
                             overlay.click_through.set_hittest(&overlay.window, true);
-                            overlay.window.request_redraw();
+                            overlay.needs_draw = true;
+                            overlay.request_redraw();
                         }
                     }
                 }
                 ElementState::Released => {
                     let mut released = false;
-                    for c in self
-                        .charms
-                        .iter_mut()
-                        .filter(|c| c.monitor_index == mon_idx)
-                    {
+                    for c in &mut self.charms {
                         if c.physics.is_grabbed() {
                             c.physics.end_grab();
                             released = true;
                         }
                     }
                     if released {
-                        self.sync_active_profile_and_save();
-                        if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
-                            overlay.window.request_redraw();
+                        self.mark_profile_dirty();
+                        for overlay in self.overlays.values_mut() {
+                            overlay.needs_draw = true;
+                            overlay.request_redraw();
                         }
                     }
                 }
                 _ => {}
             },
             WindowEvent::RedrawRequested => {
+                if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                    overlay.awaiting_redraw = false;
+                }
                 if self.paused {
                     return;
                 }
@@ -1723,10 +2044,24 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
                     .filter(|c| c.monitor_index == mon_idx)
                     .map(|c| (c.runtime_id, &c.physics, &c.appearance))
                     .collect();
-                if let Some(overlay) = self.overlays.get_mut(&mon_idx)
-                    && overlay.renderer.render_many(&items)
-                {
-                    overlay.needs_draw = false;
+                if let Some(overlay) = self.overlays.get_mut(&mon_idx) {
+                    match overlay.renderer.render_many_status(&items) {
+                        FrameStatus::Presented => {
+                            overlay.needs_draw = false;
+                            overlay.surface_retry_count = 0;
+                        }
+                        FrameStatus::RetryNeeded => {
+                            if overlay.surface_retry_count < 3 {
+                                overlay.surface_retry_count += 1;
+                                overlay.needs_draw = true;
+                            } else {
+                                overlay.needs_draw = false;
+                            }
+                        }
+                        FrameStatus::Skipped => {
+                            overlay.needs_draw = false;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1734,21 +2069,20 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let mut studio_outcome = StudioOutcome::default();
-        if let Some(studio) = &mut self.studio {
-            studio_outcome = studio.poll_background();
-        }
-        if studio_outcome.picked_file.is_some()
-            || studio_outcome.appearance_changed
-            || studio_outcome.textures_changed
-            || studio_outcome.should_close
-            || !studio_outcome.commands.is_empty()
-        {
-            self.apply_studio_outcome(event_loop, studio_outcome);
-        }
-        let studio_deadline = self.studio.as_ref().and_then(|s| s.next_repaint_deadline());
-
         let now = Instant::now();
+        if let Some(dirty_at) = self.profile_dirty_since
+            && now.duration_since(dirty_at) >= PROFILE_SAVE_DEBOUNCE
+        {
+            self.sync_active_profile_and_save();
+        }
+
+        if self.studio_wake_pending {
+            self.studio_wake_pending = false;
+            if let Some(studio) = &mut self.studio {
+                studio.queue_redraw();
+            }
+        }
+
         if !self.paused
             && self.store.fullscreen_auto_hide
             && now.duration_since(self.last_fullscreen_check) >= FULLSCREEN_POLL_INTERVAL
@@ -1790,6 +2124,19 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
             for overlay in self.overlays.values_mut() {
                 overlay.cursor_updated_this_frame = false;
             }
+            let mut studio_outcome = StudioOutcome::default();
+            if let Some(studio) = &mut self.studio {
+                studio_outcome = studio.poll_background(false);
+            }
+            if studio_outcome.picked_file.is_some()
+                || studio_outcome.appearance_changed
+                || studio_outcome.textures_changed
+                || studio_outcome.should_close
+                || !studio_outcome.commands.is_empty()
+            {
+                self.apply_studio_outcome(event_loop, studio_outcome);
+            }
+            let studio_deadline = self.studio.as_ref().and_then(|s| s.next_repaint_deadline());
             let next_wake = match (self.paused, studio_deadline) {
                 (true, Some(sd)) => ControlFlow::WaitUntil(sd),
                 (true, None) => ControlFlow::Wait,
@@ -1800,7 +2147,7 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
             return;
         }
 
-        self.update_pointers_from_os();
+        self.update_pointers_from_os(event_loop);
         for overlay in self.overlays.values_mut() {
             overlay.cursor_updated_this_frame = false;
         }
@@ -1809,26 +2156,63 @@ impl ApplicationHandler<AppEvent> for HangieeApp {
         self.last_tick = now;
 
         let active_monitors = self.step_all_physics_and_sfx(dt);
-        let mut any_active = false;
-        for (&mon_idx, overlay) in &mut self.overlays {
-            if overlay.fullscreen_hidden {
-                continue;
+        let any_needs_draw = self
+            .overlays
+            .values()
+            .any(|o| !o.fullscreen_hidden && o.needs_draw);
+        let any_active = !active_monitors.is_empty() || any_needs_draw;
+        let studio_overdue = self
+            .studio
+            .as_ref()
+            .is_some_and(|s| s.is_redraw_overdue(now));
+        if !studio_overdue && any_active && (any_needs_draw || now >= self.next_overlay_frame) {
+            for (&mon_idx, overlay) in &mut self.overlays {
+                if overlay.fullscreen_hidden {
+                    continue;
+                }
+                if active_monitors.contains(&mon_idx) || overlay.needs_draw {
+                    overlay.request_redraw();
+                }
             }
-            if active_monitors.contains(&mon_idx) || overlay.needs_draw {
-                overlay.window.request_redraw();
-                any_active = true;
+            while self.next_overlay_frame <= now {
+                self.next_overlay_frame += ACTIVE_FRAME_INTERVAL;
             }
+            if self.next_overlay_frame.saturating_duration_since(now) > ACTIVE_FRAME_INTERVAL {
+                self.next_overlay_frame = now + ACTIVE_FRAME_INTERVAL;
+            }
+        } else if any_active && self.next_overlay_frame <= now {
+            self.next_overlay_frame = now + ACTIVE_FRAME_INTERVAL;
         }
 
+        let any_overlay_awaiting = self
+            .overlays
+            .values()
+            .any(|o| !o.fullscreen_hidden && o.awaiting_redraw);
+        let mut studio_outcome = StudioOutcome::default();
+        if let Some(studio) = &mut self.studio {
+            studio_outcome = studio.poll_background(any_overlay_awaiting);
+        }
+        if studio_outcome.picked_file.is_some()
+            || studio_outcome.appearance_changed
+            || studio_outcome.textures_changed
+            || studio_outcome.should_close
+            || !studio_outcome.commands.is_empty()
+        {
+            self.apply_studio_outcome(event_loop, studio_outcome);
+        }
+        let studio_deadline = self.studio.as_ref().and_then(|s| s.next_repaint_deadline());
+
         let overlay_deadline = if any_active {
-            now + ACTIVE_FRAME_INTERVAL
+            self.next_overlay_frame.max(now + Duration::from_millis(2))
         } else {
+            self.next_overlay_frame = now + ACTIVE_FRAME_INTERVAL;
             now + IDLE_HOVER_POLL_INTERVAL
         };
         let next_wake = match studio_deadline {
             Some(sd) => sd.min(overlay_deadline),
             None => overlay_deadline,
-        };
+        }
+        .max(now + Duration::from_millis(2));
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
 }
@@ -1894,6 +2278,12 @@ fn discover_all_packs() -> Vec<StudioPackSummary> {
 
 fn build_tray_icon() -> Icon {
     let size = 32u32;
+    if let Some(rgba) = app_logo_rgba(size)
+        && let Ok(icon) = Icon::from_rgba(rgba, size, size)
+    {
+        return icon;
+    }
+
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let center = Vec2::new(size as f32 * 0.5, size as f32 * 0.5);
 
@@ -1921,6 +2311,11 @@ fn build_tray_icon() -> Icon {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    let Some(mut instance_guard) = SingleInstanceGuard::try_acquire() else {
+        log::info!("Hangiee is already running; activated existing instance.");
+        return;
+    };
+
     let mut builder = EventLoop::<AppEvent>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -1930,6 +2325,10 @@ fn main() {
 
     let event_loop = builder.build().expect("failed to build winit event loop");
     let proxy = event_loop.create_proxy();
+    let activate_proxy = proxy.clone();
+    instance_guard.listen_for_activation(move || {
+        let _ = activate_proxy.send_event(AppEvent::ActivateExisting);
+    });
     let mut app = HangieeApp::new(proxy);
     if let Err(err) = event_loop.run_app(&mut app) {
         log::error!("event loop exited with error: {err}");

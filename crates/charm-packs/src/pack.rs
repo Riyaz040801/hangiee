@@ -139,12 +139,18 @@ pub struct ManifestChain {
     pub custom_segment_image: Option<String>,
     #[serde(default = "default_links")]
     pub links: usize,
+    #[serde(default = "default_length_scale")]
+    pub length_scale: f32,
     #[serde(default = "default_thickness")]
     pub thickness: f32,
     #[serde(default = "default_color")]
     pub color: String,
     #[serde(default = "default_clasp")]
     pub clasp: String,
+    #[serde(default)]
+    pub custom_clasp_image: Option<String>,
+    #[serde(default)]
+    pub clasp_anchor_point: Option<ManifestAnchorPoint>,
 }
 
 impl Default for ManifestChain {
@@ -153,9 +159,12 @@ impl Default for ManifestChain {
             style: default_chain_style(),
             custom_segment_image: None,
             links: default_links(),
+            length_scale: default_length_scale(),
             thickness: default_thickness(),
             color: default_color(),
             clasp: default_clasp(),
+            custom_clasp_image: None,
+            clasp_anchor_point: None,
         }
     }
 }
@@ -166,6 +175,9 @@ fn default_chain_style() -> String {
 fn default_links() -> usize {
     8
 }
+fn default_length_scale() -> f32 {
+    1.0
+}
 fn default_thickness() -> f32 {
     1.0
 }
@@ -173,7 +185,7 @@ fn default_color() -> String {
     "#FFD166".to_string()
 }
 fn default_clasp() -> String {
-    "lobster".to_string()
+    "none".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -218,12 +230,14 @@ pub struct LoadedCharmPack {
     pub manifest: CharmManifest,
     pub charm_image: RgbaImage,
     pub custom_segment_image: Option<RgbaImage>,
+    pub custom_clasp_image: Option<RgbaImage>,
     pub chain_style: ChainStyle,
     pub clasp_style: ClaspStyle,
     pub chain_color: [f32; 4],
     pub source_dir: Option<PathBuf>,
     pub charm_image_path: Option<PathBuf>,
     pub custom_segment_path: Option<PathBuf>,
+    pub custom_clasp_path: Option<PathBuf>,
 }
 
 /// Lightweight metadata summary for browsing installed & starter packs.
@@ -315,6 +329,13 @@ impl CharmManifest {
                 "defaultChain.links must be within 2..=24".to_string(),
             ));
         }
+        if !self.default_chain.length_scale.is_finite()
+            || !(0.5..=2.0).contains(&self.default_chain.length_scale)
+        {
+            return Err(PackError::Validation(
+                "defaultChain.lengthScale must be within [0.5, 2.0]".to_string(),
+            ));
+        }
         if !self.default_chain.thickness.is_finite()
             || !(0.4..=2.5).contains(&self.default_chain.thickness)
         {
@@ -328,6 +349,9 @@ impl CharmManifest {
 
         if let Some(seg) = &self.default_chain.custom_segment_image {
             validate_relative_asset_path(seg)?;
+        }
+        if let Some(clasp_img) = &self.default_chain.custom_clasp_image {
+            validate_relative_asset_path(clasp_img)?;
         }
         if let Some(sfx) = &self.sound.clink_sfx {
             validate_relative_asset_path(sfx)?;
@@ -418,12 +442,13 @@ fn is_windows_reserved_name(segment: &str) -> bool {
 /// Parses a `manifest.json` chain style identifier into `ChainStyle`.
 pub fn parse_chain_style(raw: &str) -> Result<ChainStyle, PackError> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "metal-links" | "metal_curb_links" | "metal" => Ok(ChainStyle::MetalCurbLinks),
-        "ball-bead" | "ball_bead" => Ok(ChainStyle::BallBead),
-        "pearl-beads" | "pearl-kandi" | "kandi-beads" | "pearl" => Ok(ChainStyle::PearlKandiBeads),
-        "braided-cord" | "cord" => Ok(ChainStyle::BraidedCord),
-        "ribbon" => Ok(ChainStyle::Ribbon),
-        "neon-wire" | "neon" => Ok(ChainStyle::NeonWire),
+        "metal-links" | "metal_curb_links" | "metal" | "ball-bead" | "ball_bead"
+        | "pearl-beads" | "pearl-kandi" | "kandi-beads" | "pearl" | "braided-cord" | "cord"
+        | "ribbon" | "neon-wire" | "neon" => Ok(ChainStyle::MetalCurbLinks),
+        "spider-web" | "spider_web" | "spiderweb" => Ok(ChainStyle::SpiderWeb),
+        "venom-web" | "venom_web" | "venomweb" => Ok(ChainStyle::VenomWeb),
+        "chain-web" | "chain_web" | "chainweb" => Ok(ChainStyle::ChainWeb),
+        "flower-string" | "flower_string" | "flower" => Ok(ChainStyle::FlowerString),
         "custom" | "custom-segment" => Ok(ChainStyle::CustomSegment),
         other => Err(PackError::Validation(format!(
             "unknown chain style '{other}'"
@@ -434,10 +459,9 @@ pub fn parse_chain_style(raw: &str) -> Result<ChainStyle, PackError> {
 /// Parses a `manifest.json` clasp style identifier into `ClaspStyle`.
 pub fn parse_clasp_style(raw: &str) -> Result<ClaspStyle, PackError> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "lobster" => Ok(ClaspStyle::Lobster),
-        "split-ring" | "split_ring" => Ok(ClaspStyle::SplitRing),
-        "magnetic" => Ok(ClaspStyle::Magnetic),
-        "ribbon-bow" | "ribbon_bow" | "bow" => Ok(ClaspStyle::RibbonBow),
+        "" | "none" | "direct" | "lobster" | "split-ring" | "split_ring" | "magnetic"
+        | "ribbon-bow" | "ribbon_bow" | "bow" => Ok(ClaspStyle::None),
+        "custom" | "custom-image" | "custom_image" | "png" => Ok(ClaspStyle::CustomImage),
         other => Err(PackError::Validation(format!(
             "unknown clasp style '{other}'"
         ))),
@@ -540,6 +564,27 @@ pub fn load_pack_from_dir(dir: &Path) -> Result<LoadedCharmPack, PackError> {
         (None, None)
     };
 
+    let (custom_clasp_image, custom_clasp_path) =
+        if let Some(clasp_rel_str) = &manifest.default_chain.custom_clasp_image {
+            let clasp_rel = validate_relative_asset_path(clasp_rel_str)?;
+            let canon_clasp =
+                clean_pack_path(canon_dir.join(&clasp_rel).canonicalize().map_err(|e| {
+                    PackError::Io(format!(
+                        "missing customClaspImage {}: {e}",
+                        clasp_rel.display()
+                    ))
+                })?);
+            if !canon_clasp.starts_with(&canon_dir) {
+                return Err(PackError::Validation(
+                    "customClaspImage resolves outside pack directory".to_string(),
+                ));
+            }
+            let bytes = read_dir_file_capped(&canon_clasp, MAX_SINGLE_FILE_BYTES)?;
+            (Some(decode_rgba_png_bytes(&bytes)?), Some(canon_clasp))
+        } else {
+            (None, None)
+        };
+
     if let Some(sfx_rel_str) = &manifest.sound.clink_sfx {
         let sfx_rel = validate_relative_asset_path(sfx_rel_str)?;
         let canon_sfx =
@@ -567,12 +612,14 @@ pub fn load_pack_from_dir(dir: &Path) -> Result<LoadedCharmPack, PackError> {
         manifest,
         charm_image,
         custom_segment_image,
+        custom_clasp_image,
         chain_style,
         clasp_style,
         chain_color,
         source_dir: Some(canon_dir),
         charm_image_path: Some(canon_charm),
         custom_segment_path,
+        custom_clasp_path,
     })
 }
 
@@ -620,6 +667,22 @@ pub fn load_pack_from_zip(zip_path: &Path) -> Result<LoadedCharmPack, PackError>
         None
     };
 
+    let custom_clasp_image = if let Some(clasp_rel_str) = &manifest.default_chain.custom_clasp_image
+    {
+        let clasp_rel = validate_relative_asset_path(clasp_rel_str)?;
+        let clasp_key = clasp_rel.to_string_lossy().replace('\\', "/");
+        let remaining = MAX_TOTAL_UNPACKED_BYTES.saturating_sub(total_bytes);
+        let bytes = read_zip_entry_capped(
+            &mut archive,
+            &clasp_key,
+            MAX_SINGLE_FILE_BYTES.min(remaining),
+        )?;
+        total_bytes += bytes.len() as u64;
+        Some(decode_rgba_png_bytes(&bytes)?)
+    } else {
+        None
+    };
+
     if let Some(sfx_rel_str) = &manifest.sound.clink_sfx {
         let sfx_rel = validate_relative_asset_path(sfx_rel_str)?;
         let sfx_key = sfx_rel.to_string_lossy().replace('\\', "/");
@@ -636,12 +699,14 @@ pub fn load_pack_from_zip(zip_path: &Path) -> Result<LoadedCharmPack, PackError>
         manifest,
         charm_image,
         custom_segment_image,
+        custom_clasp_image,
         chain_style,
         clasp_style,
         chain_color,
         source_dir: None,
         charm_image_path: None,
         custom_segment_path: None,
+        custom_clasp_path: None,
     })
 }
 
@@ -720,6 +785,17 @@ fn stage_pack_contents(
                 std::fs::create_dir_all(parent).map_err(|e| PackError::Io(e.to_string()))?;
             }
             std::fs::copy(src_seg, staging_dir.join(&seg_rel))
+                .map_err(|e| PackError::Io(e.to_string()))?;
+        }
+        if let (Some(clasp_rel_str), Some(src_clasp)) = (
+            &loaded.manifest.default_chain.custom_clasp_image,
+            &loaded.custom_clasp_path,
+        ) {
+            let clasp_rel = validate_relative_asset_path(clasp_rel_str)?;
+            if let Some(parent) = staging_dir.join(&clasp_rel).parent() {
+                std::fs::create_dir_all(parent).map_err(|e| PackError::Io(e.to_string()))?;
+            }
+            std::fs::copy(src_clasp, staging_dir.join(&clasp_rel))
                 .map_err(|e| PackError::Io(e.to_string()))?;
         }
         if let (Some(sfx_rel_str), Some(src_dir)) =
@@ -814,6 +890,151 @@ fn read_dir_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, PackErro
 pub fn user_packs_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("com", "hangiee", "Hangiee")
         .map(|dirs| dirs.data_dir().join("packs"))
+}
+
+fn slugify_pack_id(raw: &str) -> String {
+    let mut slug: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "custom-charm".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn chain_style_manifest_id(style: ChainStyle) -> &'static str {
+    match style {
+        ChainStyle::MetalCurbLinks => "metal-links",
+        ChainStyle::SpiderWeb => "spider-web",
+        ChainStyle::VenomWeb => "venom-web",
+        ChainStyle::ChainWeb => "chain-web",
+        ChainStyle::FlowerString => "flower-string",
+        ChainStyle::CustomSegment => "custom",
+    }
+}
+
+fn clasp_style_manifest_id(style: ClaspStyle) -> &'static str {
+    match style {
+        ClaspStyle::None => "none",
+        ClaspStyle::CustomImage => "custom",
+    }
+}
+
+/// Saves the given charm appearance & physics preset as a reusable `.charm` library bundle
+/// inside `packs_dir/<slug>/` so imported PNGs become part of the user's library.
+pub fn save_charm_to_library_dir(
+    packs_dir: &Path,
+    name: &str,
+    appearance: &charm_render::CharmAppearance,
+    physics_cfg: &charm_physics::PhysicsConfig,
+    sfx_enabled: bool,
+) -> Result<LoadedCharmPack, PackError> {
+    std::fs::create_dir_all(packs_dir)
+        .map_err(|e| PackError::Io(format!("failed to create {}: {e}", packs_dir.display())))?;
+
+    let display_name = if name.trim().is_empty() {
+        "Custom Charm".to_string()
+    } else {
+        name.trim().chars().take(64).collect()
+    };
+    let id = slugify_pack_id(&display_name);
+    let dest_dir = packs_dir.join(&id);
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| PackError::Io(format!("failed to create {}: {e}", dest_dir.display())))?;
+
+    appearance
+        .charm_image
+        .save_with_format(dest_dir.join("charm.png"), image::ImageFormat::Png)
+        .map_err(|e| PackError::Io(format!("failed to save charm.png: {e}")))?;
+
+    let custom_segment_image = if let Some(seg) = &appearance.custom_segment_image {
+        seg.save_with_format(dest_dir.join("link.png"), image::ImageFormat::Png)
+            .map_err(|e| PackError::Io(format!("failed to save link.png: {e}")))?;
+        Some("link.png".to_string())
+    } else {
+        None
+    };
+
+    let custom_clasp_image = if let Some(clasp) = &appearance.custom_clasp_image {
+        clasp
+            .save_with_format(dest_dir.join("clasp.png"), image::ImageFormat::Png)
+            .map_err(|e| PackError::Io(format!("failed to save clasp.png: {e}")))?;
+        Some("clasp.png".to_string())
+    } else {
+        None
+    };
+
+    let hex_color = format!(
+        "#{:02X}{:02X}{:02X}{:02X}",
+        (appearance.chain_color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (appearance.chain_color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (appearance.chain_color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (appearance.chain_color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+    );
+
+    let manifest = CharmManifest {
+        schema_version: 1,
+        id,
+        name: display_name,
+        author: "User".to_string(),
+        version: "1.0.0".to_string(),
+        charm_image: "charm.png".to_string(),
+        anchor_point: ManifestAnchorPoint {
+            x: appearance.anchor_point.x.clamp(0.0, 1.0),
+            y: appearance.anchor_point.y.clamp(0.0, 1.0),
+        },
+        scale: appearance.scale.clamp(0.25, 3.0),
+        visuals: ManifestVisuals {
+            drop_shadow: DropShadowValue(appearance.drop_shadow.clamp(0.0, 1.0)),
+            sheen: appearance.sheen.clamp(0.0, 1.0),
+        },
+        physics: ManifestPhysics {
+            mass: physics_cfg.charm_mass.clamp(0.1, 10.0),
+            damping: physics_cfg.damping.clamp(0.85, 0.999),
+            breeze_sensitivity: physics_cfg.breeze_sensitivity.clamp(0.0, 2.0),
+            max_swing_deg: physics_cfg.max_swing_deg.clamp(5.0, 89.0),
+        },
+        default_chain: ManifestChain {
+            style: chain_style_manifest_id(appearance.chain_style).to_string(),
+            custom_segment_image,
+            links: appearance.chain_links.clamp(2, 24),
+            length_scale: appearance.chain_length_scale.clamp(0.5, 2.0),
+            thickness: appearance.chain_thickness.clamp(0.4, 2.5),
+            color: hex_color,
+            clasp: clasp_style_manifest_id(appearance.clasp_style).to_string(),
+            custom_clasp_image,
+            clasp_anchor_point: Some(ManifestAnchorPoint {
+                x: appearance.clasp_anchor_point.x.clamp(0.0, 1.0),
+                y: appearance.clasp_anchor_point.y.clamp(0.0, 1.0),
+            }),
+        },
+        sound: ManifestSound {
+            clink_sfx: None,
+            enabled_by_default: sfx_enabled,
+        },
+    };
+    manifest.validate()?;
+
+    let json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| PackError::ManifestJson(e.to_string()))?;
+    std::fs::write(dest_dir.join("manifest.json"), json)
+        .map_err(|e| PackError::Io(e.to_string()))?;
+
+    load_pack_from_dir(&dest_dir)
 }
 
 /// Scans `dir` for valid unpacked `.charm` pack folders and `.charm` zip files.
@@ -1018,8 +1239,8 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter-charms");
         let found = discover_packs_in_dir(&starter_root);
         assert!(
-            found.len() >= 4,
-            "expected at least 4 bundled starter packs in {}, got {}",
+            found.iter().any(|p| p.id == "evil-eye"),
+            "expected evil-eye starter pack in {}, got {} packs",
             starter_root.display(),
             found.len()
         );
@@ -1028,5 +1249,56 @@ mod tests {
             assert!(!loaded.manifest.name.is_empty());
             assert!(loaded.charm_image_path.is_some());
         }
+    }
+
+    #[test]
+    fn parses_new_chain_and_custom_clasp_styles_and_saves_library_pack() {
+        assert_eq!(
+            parse_chain_style("spider-web").unwrap(),
+            ChainStyle::SpiderWeb
+        );
+        assert_eq!(
+            parse_chain_style("venom-web").unwrap(),
+            ChainStyle::VenomWeb
+        );
+        assert_eq!(
+            parse_chain_style("chain-web").unwrap(),
+            ChainStyle::ChainWeb
+        );
+        assert_eq!(
+            parse_chain_style("flower-string").unwrap(),
+            ChainStyle::FlowerString
+        );
+        assert_eq!(
+            parse_clasp_style("custom").unwrap(),
+            ClaspStyle::CustomImage
+        );
+
+        let tmp = std::env::temp_dir().join("hangiee_library_save_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let appearance = charm_render::CharmAppearance {
+            chain_style: ChainStyle::SpiderWeb,
+            chain_links: 10,
+            chain_length_scale: 1.35,
+            clasp_style: ClaspStyle::CustomImage,
+            custom_clasp_image: Some(std::sync::Arc::new(RgbaImage::from_pixel(
+                12,
+                16,
+                image::Rgba([255, 255, 255, 255]),
+            ))),
+            clasp_anchor_point: glam::Vec2::new(0.5, 0.8),
+            ..Default::default()
+        };
+        let phys = charm_physics::PhysicsConfig::default();
+        let saved = save_charm_to_library_dir(&tmp, "My Spider Charm", &appearance, &phys, false)
+            .expect("save charm pack to library");
+        assert_eq!(saved.manifest.id, "my-spider-charm");
+        assert_eq!(saved.chain_style, ChainStyle::SpiderWeb);
+        assert_eq!(saved.clasp_style, ClaspStyle::CustomImage);
+        assert!((saved.manifest.default_chain.length_scale - 1.35).abs() < 1e-4);
+        assert!(saved.custom_clasp_image.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

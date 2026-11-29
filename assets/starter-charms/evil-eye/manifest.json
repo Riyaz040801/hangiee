@@ -26,7 +26,7 @@
     "links": 8,
     "thickness": 1.0,
     "color": "#FFD166",
-    "clasp": "lobster"
+    "clasp": "none"
   },
   "sound": {
     "clinkSfx": null,

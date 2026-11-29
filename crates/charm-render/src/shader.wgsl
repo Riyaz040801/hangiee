@@ -19,6 +19,12 @@ var t_link: texture_2d<f32>;
 @group(2) @binding(1)
 var s_link: sampler;
 
+@group(3) @binding(0)
+var t_clasp: texture_2d<f32>;
+
+@group(3) @binding(1)
+var s_clasp: sampler;
+
 struct VertexInput {
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
@@ -111,7 +117,68 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return premul(tex.rgb * in.color.rgb, tex.a * in.color.a);
     }
 
+    if mode == 17 {
+        // Custom imported PNG clasp image.
+        let tex = textureSample(t_clasp, s_clasp, in.uv);
+        return premul(tex.rgb * in.color.rgb, tex.a * in.color.a);
+    }
+
     let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+
+    if mode == 13 {
+        // Spider Web: delicate silk spine with radial web cross-threads and dew highlights.
+        let spine = 1.0 - smoothstep(0.06, 0.16, abs(p.y));
+        let u_rep = fract(in.uv.x * 2.0) * 2.0 - 1.0;
+        let spoke = 1.0 - smoothstep(0.05, 0.13, abs(abs(p.y) - (1.0 - abs(u_rep)) * 0.78));
+        let arch = 1.0 - smoothstep(0.05, 0.13, abs(abs(p.y) - (0.36 + 0.18 * cos(u_rep * 2.6))));
+        let node = 1.0 - smoothstep(0.14, 0.24, length(vec2<f32>(u_rep, p.y)));
+        let mask = max(max(spine, spoke * 0.85), max(arch * 0.78, node * 0.9));
+        let silk_rgb = mix(in.color.rgb, vec3<f32>(0.96, 0.98, 1.0), 0.55);
+        return premul(silk_rgb, in.color.a * mask);
+    }
+
+    if mode == 14 {
+        // Venom Web: glossy dark organic symbiote strands with branching tendrils.
+        let wave = sin(in.uv.x * 6.28318 + in.params.y * 1.7) * 0.20;
+        let core = 1.0 - smoothstep(0.22, 0.42, abs(p.y - wave));
+        let tendril_y = sin(in.uv.x * 12.5663 - in.params.y * 2.3) * 0.62;
+        let tendril = 1.0 - smoothstep(0.08, 0.22, abs(p.y - tendril_y));
+        let mask = max(core, tendril * 0.88);
+        let dark_base = mix(vec3<f32>(0.04, 0.04, 0.06), in.color.rgb * 0.28, 0.35);
+        let wet_spec = (1.0 - smoothstep(0.04, 0.16, abs(p.y - wave + 0.10))) * core * 0.58;
+        return premul(dark_base + vec3<f32>(wet_spec), in.color.a * mask);
+    }
+
+    if mode == 15 {
+        // Chain Web: interlocked metallic links bridged with fine cross-webbing.
+        let q = vec2<f32>(abs(p.x), abs(p.y));
+        let outer = length(vec2<f32>(max(q.x - 0.35, 0.0), q.y));
+        let ring = abs(outer - 0.38);
+        let metal = 1.0 - smoothstep(0.14, 0.25, ring);
+        let web_x = 1.0 - smoothstep(0.04, 0.12, abs(abs(p.y) - abs(p.x) * 0.75)) * step(abs(p.x), 0.85);
+        let web_mid = (1.0 - smoothstep(0.04, 0.11, abs(p.y))) * 0.65;
+        let mask = max(metal, max(web_x * 0.75, web_mid));
+        let hi = smoothstep(0.55, -0.55, p.y) * 0.24 * metal;
+        let rgb = mix(vec3<f32>(0.90, 0.92, 0.96), in.color.rgb + vec3<f32>(hi), metal);
+        return premul(rgb, in.color.a * mask);
+    }
+
+    if mode == 16 {
+        // Flower String: delicate vine thread with 5-petal blossoms along each segment.
+        let stem = 1.0 - smoothstep(0.06, 0.15, abs(p.y));
+        let fc = vec2<f32>(p.x * 1.15, p.y);
+        let r = length(fc);
+        let a = atan2(fc.y, fc.x);
+        let petal_r = 0.44 + 0.24 * cos(a * 5.0 + in.params.y * 1.1);
+        let petals = 1.0 - smoothstep(petal_r - 0.10, petal_r + 0.08, r);
+        let center_dot = 1.0 - smoothstep(0.13, 0.22, r);
+        let mask = max(stem, petals);
+        let vine_rgb = vec3<f32>(0.38, 0.56, 0.42);
+        let petal_rgb = in.color.rgb + vec3<f32>((1.0 - smoothstep(0.15, 0.45, r)) * 0.14);
+        var rgb = mix(vine_rgb, petal_rgb, petals);
+        rgb = mix(rgb, vec3<f32>(0.98, 0.90, 0.62), center_dot);
+        return premul(rgb, in.color.a * mask);
+    }
 
     if mode == 1 {
         // Metal curb links: beveled oval ring with specular highlight.
@@ -171,13 +238,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     if mode == 8 {
-        // Clasp: Lobster claw oval hook.
-        let q = vec2<f32>(p.x * 1.15, p.y * 0.9);
-        let ring = abs(length(q) - 0.56);
+        // Clasp: Upright hanging lobster clasp with top pin and bottom attachment eye.
+        let body_q = vec2<f32>(p.x * 1.45, (p.y + 0.04) * 0.92);
+        let ring = abs(length(body_q) - 0.50);
         let body = 1.0 - smoothstep(0.16, 0.28, ring);
-        let knob = 1.0 - smoothstep(0.22, 0.32, length(p - vec2<f32>(0.42, 0.05)));
-        let mask = max(body, knob);
-        let hi = smoothstep(0.5, -0.5, p.y) * 0.22;
+        let top_pin = 1.0 - smoothstep(0.18, 0.30, length(p - vec2<f32>(0.0, -0.68)));
+        let lever = 1.0 - smoothstep(0.13, 0.24, length(p - vec2<f32>(0.36, -0.10)));
+        let mask = max(max(body, top_pin), lever);
+        let hi = smoothstep(0.5, -0.5, p.y) * 0.24;
         return premul(in.color.rgb + vec3<f32>(hi), in.color.a * mask);
     }
 

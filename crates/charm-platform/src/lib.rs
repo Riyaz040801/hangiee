@@ -32,6 +32,7 @@ pub fn overlay_window_attributes(
 ) -> WindowAttributes {
     let attrs = Window::default_attributes()
         .with_title(title)
+        .with_visible(false)
         .with_transparent(true)
         .with_decorations(false)
         .with_resizable(false)
@@ -87,6 +88,15 @@ pub fn configure_overlay_window(window: &Window) {
     platform::configure_window(window);
 }
 
+/// Restores a minimized/backgrounded window (such as Hangiee Studio) and raises it to the
+/// foreground on desktop platforms.
+pub fn bring_window_to_front(window: &Window) {
+    window.set_minimized(false);
+    window.set_visible(true);
+    platform::bring_window_to_front(window);
+    window.focus_window();
+}
+
 /// Persistent OS pointer & fullscreen state tracker that caches display connections (e.g., X11).
 #[derive(Default)]
 pub struct PointerTracker {
@@ -112,6 +122,37 @@ impl PointerTracker {
     ) -> bool {
         self.inner
             .is_monitor_fullscreen(monitor_rect, ignored_windows)
+    }
+}
+
+/// Process-wide single-instance lock so launching Hangiee repeatedly activates the running
+/// instance instead of spawning duplicate overlays and tray icons.
+pub struct SingleInstanceGuard {
+    inner: Option<platform::PlatformSingleInstance>,
+}
+
+impl SingleInstanceGuard {
+    /// Tries to become the primary Hangiee instance.
+    ///
+    /// Returns `None` if another instance already holds the lock (after signaling it to wake).
+    pub fn try_acquire() -> Option<Self> {
+        platform::PlatformSingleInstance::try_acquire().map(|inner| Self { inner: Some(inner) })
+    }
+
+    /// Starts listening for secondary launch signals and invokes `on_activate` when triggered.
+    pub fn listen_for_activation<F>(&mut self, on_activate: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        if let Some(inner) = &mut self.inner {
+            inner.listen_for_activation(Box::new(on_activate));
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.inner.take();
     }
 }
 
@@ -170,7 +211,12 @@ mod platform {
     use super::{MonitorRect, PointerSnapshot};
     use glam::Vec2;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT, RECT, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
     };
@@ -178,20 +224,117 @@ mod platform {
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+        WaitForSingleObject,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
-        GetShellWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-        IsIconic, IsWindowVisible, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GWL_STYLE,
+        GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, IsIconic,
+        IsWindowVisible, IsZoomed, SM_SWAPBUTTON, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CAPTION, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_THICKFRAME,
     };
     use winit::window::Window;
 
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
     const APP_VALUE_NAME: &str = "Hangiee\0";
+    const SINGLE_INSTANCE_MUTEX: &str = "Local\\HangieeSingleInstanceLock\0";
+    const ACTIVATE_EVENT_NAME: &str = "Local\\HangieeActivateStudioEvent\0";
+
+    #[derive(Clone, Copy)]
+    struct SendHandle(HANDLE);
+    // SAFETY: Win32 event handles can be waited on and signaled across threads until closed in Drop.
+    unsafe impl Send for SendHandle {}
+
+    pub struct PlatformSingleInstance {
+        mutex: HANDLE,
+        activate_event: HANDLE,
+        stop: Arc<AtomicBool>,
+        waiter: Option<JoinHandle<()>>,
+    }
+
+    impl PlatformSingleInstance {
+        pub fn try_acquire() -> Option<Self> {
+            Self::try_acquire_with_names(SINGLE_INSTANCE_MUTEX, ACTIVATE_EVENT_NAME)
+        }
+
+        pub fn try_acquire_with_names(mutex_name: &str, event_name: &str) -> Option<Self> {
+            let mutex_w: Vec<u16> = mutex_name.encode_utf16().collect();
+            let event_w: Vec<u16> = event_name.encode_utf16().collect();
+            // SAFETY: null-terminated UTF-16 strings valid for call duration.
+            unsafe {
+                let mutex = CreateMutexW(std::ptr::null(), 1, mutex_w.as_ptr());
+                if mutex.is_null() {
+                    return None;
+                }
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    CloseHandle(mutex);
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_w.as_ptr());
+                    if !ev.is_null() {
+                        SetEvent(ev);
+                        CloseHandle(ev);
+                    }
+                    return None;
+                }
+                let activate_event = CreateEventW(std::ptr::null(), 0, 0, event_w.as_ptr());
+                Some(Self {
+                    mutex,
+                    activate_event,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    waiter: None,
+                })
+            }
+        }
+
+        pub fn listen_for_activation(&mut self, on_activate: Box<dyn Fn() + Send + 'static>) {
+            if self.activate_event.is_null() || self.waiter.is_some() {
+                return;
+            }
+            let ev = SendHandle(self.activate_event);
+            let stop = self.stop.clone();
+            self.waiter = Some(std::thread::spawn(move || {
+                let handle = ev;
+                loop {
+                    // SAFETY: `activate_event` remains open until after `waiter.join()` in Drop.
+                    let wait_res = unsafe { WaitForSingleObject(handle.0, INFINITE) };
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if wait_res == WAIT_OBJECT_0 {
+                        on_activate();
+                    } else {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    impl Drop for PlatformSingleInstance {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            // SAFETY: Closing handles only after joining the waiter thread.
+            unsafe {
+                if !self.activate_event.is_null() {
+                    SetEvent(self.activate_event);
+                    if let Some(handle) = self.waiter.take() {
+                        let _ = handle.join();
+                    }
+                    CloseHandle(self.activate_event);
+                }
+                if !self.mutex.is_null() {
+                    CloseHandle(self.mutex);
+                }
+            }
+        }
+    }
 
     #[derive(Default)]
     pub struct PlatformPointerTracker;
@@ -214,7 +357,14 @@ mod platform {
         let class_name = String::from_utf16_lossy(&buf[..len as usize]);
         matches!(
             class_name.as_str(),
-            "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            "WorkerW"
+                | "Progman"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "TaskListThumbnailWnd"
         )
     }
 
@@ -238,6 +388,22 @@ mod platform {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
+        }
+    }
+
+    pub fn bring_window_to_front(window: &Window) {
+        let Some(hwnd) = hwnd_from_window(window) else {
+            return;
+        };
+        // SAFETY: `hwnd` is a valid Win32 window handle owned by `window` on the UI thread.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
         }
     }
 
@@ -334,16 +500,22 @@ mod platform {
                     return false;
                 }
 
-                // Ignore normal titled/maximized windows when taskbar is auto-hidden (`WS_CAPTION`).
+                // Ignore normal titled/resizable/maximized desktop windows covering only the work area.
                 let style = GetWindowLongW(fg, GWL_STYLE) as u32;
                 if (style & WS_CAPTION) == WS_CAPTION {
                     return false;
                 }
+                if IsZoomed(fg) != 0 && (style & WS_THICKFRAME) != 0 {
+                    return false;
+                }
+                if mi.rcWork.bottom < mon.bottom && fg_rect.bottom <= mi.rcWork.bottom + 8 {
+                    return false;
+                }
 
-                fg_rect.left <= mon.left
-                    && fg_rect.top <= mon.top
-                    && fg_rect.right >= mon.right
-                    && fg_rect.bottom >= mon.bottom
+                fg_rect.left <= mon.left + 1
+                    && fg_rect.top <= mon.top + 1
+                    && fg_rect.right >= mon.right - 1
+                    && fg_rect.bottom >= mon.bottom - 1
             }
         }
     }
@@ -428,6 +600,16 @@ mod platform {
     #[derive(Default)]
     pub struct PlatformPointerTracker;
 
+    pub struct PlatformSingleInstance;
+
+    impl PlatformSingleInstance {
+        pub fn try_acquire() -> Option<Self> {
+            Some(Self)
+        }
+
+        pub fn listen_for_activation(&mut self, _on_activate: Box<dyn Fn() + Send + 'static>) {}
+    }
+
     pub fn configure_window(window: &Window) {
         let Ok(handle) = window.window_handle() else {
             return;
@@ -449,6 +631,8 @@ mod platform {
             }
         }
     }
+
+    pub fn bring_window_to_front(_window: &Window) {}
 
     impl PlatformPointerTracker {
         pub fn query(&mut self, window: &Window) -> Option<PointerSnapshot> {
@@ -545,6 +729,16 @@ mod platform {
         x11_unavailable: bool,
     }
 
+    pub struct PlatformSingleInstance;
+
+    impl PlatformSingleInstance {
+        pub fn try_acquire() -> Option<Self> {
+            Some(Self)
+        }
+
+        pub fn listen_for_activation(&mut self, _on_activate: Box<dyn Fn() + Send + 'static>) {}
+    }
+
     struct X11State {
         conn: RustConnection,
         root: u32,
@@ -561,6 +755,8 @@ mod platform {
             _ => None,
         }
     }
+
+    pub fn bring_window_to_front(_window: &Window) {}
 
     pub fn configure_window(window: &Window) {
         let Some(xid) = xid_from_window(window) else {
@@ -781,7 +977,19 @@ mod platform {
     #[derive(Default)]
     pub struct PlatformPointerTracker;
 
+    pub struct PlatformSingleInstance;
+
+    impl PlatformSingleInstance {
+        pub fn try_acquire() -> Option<Self> {
+            Some(Self)
+        }
+
+        pub fn listen_for_activation(&mut self, _on_activate: Box<dyn Fn() + Send + 'static>) {}
+    }
+
     pub fn configure_window(_window: &Window) {}
+
+    pub fn bring_window_to_front(_window: &Window) {}
 
     impl PlatformPointerTracker {
         pub fn query(&mut self, _window: &Window) -> Option<PointerSnapshot> {
@@ -829,5 +1037,24 @@ mod tests {
         let desktop = format_linux_autostart_entry("/opt/100%/hangiee\\bin");
         assert!(desktop.contains("Exec=\"/opt/100%%/hangiee\\\\bin\""));
         assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn single_instance_blocks_second_acquire_and_releases_on_drop() {
+        let mutex_name = "Local\\HangieeUnitTestMutex\0";
+        let event_name = "Local\\HangieeUnitTestEvent\0";
+        let guard =
+            platform::PlatformSingleInstance::try_acquire_with_names(mutex_name, event_name);
+        assert!(guard.is_some());
+        assert!(
+            platform::PlatformSingleInstance::try_acquire_with_names(mutex_name, event_name)
+                .is_none()
+        );
+        drop(guard);
+        assert!(
+            platform::PlatformSingleInstance::try_acquire_with_names(mutex_name, event_name)
+                .is_some()
+        );
     }
 }
