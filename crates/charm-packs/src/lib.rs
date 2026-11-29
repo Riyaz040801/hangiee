@@ -6,7 +6,8 @@ pub mod pack;
 pub use modules::{CharmModule, ModuleCommand, ModuleRegistry, TriggerEvent};
 pub use pack::{
     CharmManifest, InstalledPackSummary, LoadedCharmPack, PackError, discover_packs_in_dir,
-    install_pack_into_dir, load_pack, load_pack_from_dir, load_pack_from_zip, user_packs_dir,
+    install_pack_into_dir, load_pack, load_pack_from_dir, load_pack_from_zip,
+    save_charm_to_library_dir, user_packs_dir,
 };
 
 use charm_physics::AnchorMode;
@@ -31,11 +32,15 @@ pub struct CharmProfileEntry {
     pub sheen: f32,
     pub chain_style: ChainStyle,
     pub chain_links: usize,
+    pub chain_length_scale: f32,
     pub chain_thickness: f32,
     pub chain_color: [f32; 4],
     pub clasp_style: ClaspStyle,
     pub custom_segment_path: Option<PathBuf>,
     pub tint_custom_segment: bool,
+    pub custom_clasp_path: Option<PathBuf>,
+    pub tint_custom_clasp: bool,
+    pub clasp_anchor_point: [f32; 2],
     pub sfx_enabled: bool,
     pub mass: f32,
     pub damping: f32,
@@ -60,11 +65,15 @@ impl Default for CharmProfileEntry {
             sheen: app.sheen,
             chain_style: app.chain_style,
             chain_links: app.chain_links,
+            chain_length_scale: app.chain_length_scale,
             chain_thickness: app.chain_thickness,
             chain_color: app.chain_color,
             clasp_style: app.clasp_style,
             custom_segment_path: None,
             tint_custom_segment: app.tint_custom_segment,
+            custom_clasp_path: None,
+            tint_custom_clasp: app.tint_custom_clasp,
+            clasp_anchor_point: [app.clasp_anchor_point.x, app.clasp_anchor_point.y],
             sfx_enabled: false,
             mass: phys.charm_mass,
             damping: phys.damping,
@@ -112,10 +121,25 @@ impl CharmProfileEntry {
             0.25
         };
         self.chain_links = self.chain_links.clamp(2, 24);
+        self.chain_length_scale = if self.chain_length_scale.is_finite() {
+            self.chain_length_scale.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
         self.chain_thickness = if self.chain_thickness.is_finite() {
             self.chain_thickness.clamp(0.4, 2.5)
         } else {
             1.0
+        };
+        self.clasp_anchor_point[0] = if self.clasp_anchor_point[0].is_finite() {
+            self.clasp_anchor_point[0].clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.clasp_anchor_point[1] = if self.clasp_anchor_point[1].is_finite() {
+            self.clasp_anchor_point[1].clamp(0.0, 1.0)
+        } else {
+            0.85
         };
         for c in &mut self.chain_color {
             *c = if c.is_finite() {
@@ -132,12 +156,12 @@ impl CharmProfileEntry {
         self.damping = if self.damping.is_finite() {
             self.damping.clamp(0.85, 0.999)
         } else {
-            0.988
+            0.994
         };
         self.breeze_sensitivity = if self.breeze_sensitivity.is_finite() {
             self.breeze_sensitivity.clamp(0.0, 2.0)
         } else {
-            0.6
+            0.75
         };
         self.max_swing_deg = if self.max_swing_deg.is_finite() {
             self.max_swing_deg.clamp(5.0, 89.0)

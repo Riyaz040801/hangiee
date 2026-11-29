@@ -17,7 +17,7 @@ license = "MIT"
 [workspace.dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
 directories = "6.0"
-egui = "0.37"
+egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = "0.37"
 egui-winit = "0.37"
 env_logger = "0.11"

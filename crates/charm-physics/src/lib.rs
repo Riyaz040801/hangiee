@@ -72,16 +72,16 @@ impl Default for PhysicsConfig {
             link_count: 8,
             link_length: 14.0,
             gravity: 1900.0,
-            damping: 0.988,
-            breeze_sensitivity: 0.6,
+            damping: 0.992,
+            breeze_sensitivity: 0.75,
             max_swing_deg: 65.0,
             charm_mass: 1.1,
             charm_hook_offset: Vec2::new(0.0, -34.0),
-            constraint_iterations: 12,
+            constraint_iterations: 18,
             fixed_dt: 1.0 / 120.0,
-            settle_linear_speed: 6.0,
-            settle_angular_speed: 0.04,
-            settle_delay_secs: 0.35,
+            settle_linear_speed: 2.5,
+            settle_angular_speed: 0.025,
+            settle_delay_secs: 0.45,
         }
     }
 }
@@ -109,7 +109,11 @@ pub struct CharmPhysics {
     config: PhysicsConfig,
     nodes: Vec<Vec2>,
     prev_nodes: Vec<Vec2>,
+    interp_prev_nodes: Vec<Vec2>,
+    render_nodes: Vec<Vec2>,
     angle: f32,
+    prev_angle: f32,
+    render_angle: f32,
     angular_vel: f32,
     grab: Option<GrabState>,
     accumulator: f32,
@@ -141,8 +145,12 @@ impl CharmPhysics {
         Self {
             config,
             prev_nodes: nodes.clone(),
+            interp_prev_nodes: nodes.clone(),
+            render_nodes: nodes.clone(),
             nodes,
             angle: 0.0,
+            prev_angle: 0.0,
+            render_angle: 0.0,
             angular_vel: 0.0,
             grab: None,
             accumulator: 0.0,
@@ -156,14 +164,15 @@ impl CharmPhysics {
         &self.config
     }
 
-    /// Returns the chain node positions in logical pixels (`[0]` is top anchor, `[last]` is hook).
+    /// Returns the interpolated chain node positions in logical pixels (`[0]` is top anchor, `[last]` is hook).
+    #[allow(clippy::misnamed_getters)]
     pub fn nodes(&self) -> &[Vec2] {
-        &self.nodes
+        &self.render_nodes
     }
 
     /// Returns the world position of the top anchor clasp.
     pub fn anchor(&self) -> Vec2 {
-        self.nodes[0]
+        self.render_nodes[0]
     }
 
     /// Returns the active anchor mode.
@@ -174,14 +183,15 @@ impl CharmPhysics {
     /// Returns the world position of the bottom keyring/hook node.
     pub fn hook_pos(&self) -> Vec2 {
         *self
-            .nodes
+            .render_nodes
             .last()
             .expect("chain always has at least 2 nodes")
     }
 
-    /// Returns the charm tilt angle in radians (`0.0` = hanging straight down).
+    /// Returns the interpolated charm tilt angle in radians (`0.0` = hanging straight down).
+    #[allow(clippy::misnamed_getters)]
     pub fn angle(&self) -> f32 {
-        self.angle
+        self.render_angle
     }
 
     /// Returns the current instantaneous velocity of the hook node in logical px/s.
@@ -197,7 +207,7 @@ impl CharmPhysics {
 
     /// Returns the world-space center of the charm body in logical pixels.
     pub fn charm_center(&self) -> Vec2 {
-        let rotated_hook = rotate_vec2(self.config.charm_hook_offset, self.angle);
+        let rotated_hook = rotate_vec2(self.config.charm_hook_offset, self.render_angle);
         self.hook_pos() - rotated_hook
     }
 
@@ -209,6 +219,11 @@ impl CharmPhysics {
     /// Returns `true` if the user is currently grabbing the charm or anchor.
     pub fn is_grabbed(&self) -> bool {
         self.grab.is_some()
+    }
+
+    /// Returns which part of the assembly is currently grabbed, if any.
+    pub fn grab_target(&self) -> Option<GrabTarget> {
+        self.grab.as_ref().map(|g| g.target)
     }
 
     /// Wakes the simulation from Idle Sleep so rendering and integration resume.
@@ -224,7 +239,11 @@ impl CharmPhysics {
             *node = anchor + Vec2::new(0.0, i as f32 * self.config.link_length);
         }
         self.prev_nodes.clone_from(&self.nodes);
+        self.interp_prev_nodes.clone_from(&self.nodes);
+        self.render_nodes.clone_from(&self.nodes);
         self.angle = 0.0;
+        self.prev_angle = 0.0;
+        self.render_angle = 0.0;
         self.angular_vel = 0.0;
         self.grab = None;
         self.accumulator = 0.0;
@@ -280,6 +299,8 @@ impl CharmPhysics {
                 *node += delta;
                 *prev += delta;
             }
+            self.render_nodes.clone_from(&self.nodes);
+            self.interp_prev_nodes.clone_from(&self.nodes);
             self.wake();
         } else {
             self.set_anchor(clamped);
@@ -314,6 +335,8 @@ impl CharmPhysics {
             self.nodes.truncate(target_nodes);
             self.prev_nodes.truncate(target_nodes);
         }
+        self.render_nodes.clone_from(&self.nodes);
+        self.interp_prev_nodes.clone_from(&self.nodes);
         self.config.link_count = link_count;
         self.wake();
     }
@@ -376,6 +399,8 @@ impl CharmPhysics {
             *node += delta * 0.25;
             *prev += delta * 0.25;
         }
+        self.render_nodes.clone_from(&self.nodes);
+        self.interp_prev_nodes.clone_from(&self.nodes);
         self.wake();
     }
 
@@ -451,12 +476,12 @@ impl CharmPhysics {
         }
         let dt = dt.clamp(1.0 / 1000.0, 0.1);
         let speed = cursor_delta.length() / dt;
-        if speed < 180.0 {
+        if speed < 60.0 {
             return;
         }
 
         let center = self.charm_center();
-        let influence_radius = 135.0;
+        let influence_radius = 150.0;
         let dist = cursor_pos.distance(center);
         if dist > influence_radius {
             return;
@@ -464,7 +489,7 @@ impl CharmPhysics {
 
         let falloff = 1.0 - (dist / influence_radius);
         let impulse = (cursor_delta / dt).clamp_length_max(1800.0)
-            * (self.config.breeze_sensitivity * falloff * 0.018 / self.config.charm_mass);
+            * (self.config.breeze_sensitivity * falloff * 0.022 / self.config.charm_mass);
 
         let len = self.nodes.len();
         for i in 1..len {
@@ -502,10 +527,27 @@ impl CharmPhysics {
             self.evaluate_idle_sleep(steps as f32 * fixed_dt);
         }
 
-        !self.is_settled()
+        if self.is_settled() {
+            self.render_nodes.clone_from(&self.nodes);
+            self.render_angle = self.angle;
+            return false;
+        }
+
+        let alpha = (self.accumulator / fixed_dt).clamp(0.0, 1.0);
+        for ((out, prev), cur) in self
+            .render_nodes
+            .iter_mut()
+            .zip(self.interp_prev_nodes.iter())
+            .zip(self.nodes.iter())
+        {
+            *out = prev.lerp(*cur, alpha);
+        }
+        self.render_angle = self.prev_angle + (self.angle - self.prev_angle) * alpha;
+        true
     }
 
     fn step_fixed(&mut self, dt: f32) {
+        self.interp_prev_nodes.clone_from(&self.nodes);
         let node_count = self.nodes.len();
         let damping = self.config.damping;
         let gravity_disp = Vec2::new(0.0, self.config.gravity * dt * dt);
@@ -577,6 +619,7 @@ impl CharmPhysics {
         let stiffness = 95.0 / self.config.charm_mass;
         let angular_damping = 10.5;
         let torque = (target_angle - self.angle) * stiffness - self.angular_vel * angular_damping;
+        self.prev_angle = self.angle;
         self.angular_vel += torque * dt;
         self.angle = (self.angle + self.angular_vel * dt).clamp(-max_rad, max_rad);
     }
@@ -595,13 +638,21 @@ impl CharmPhysics {
             max_speed = max_speed.max(speed);
         }
 
-        if max_speed < self.config.settle_linear_speed
+        let last = self.nodes.len() - 1;
+        let near_vertical_rest =
+            self.angle.abs() < 0.03 && (self.nodes[last].x - self.nodes[0].x).abs() < 2.5;
+
+        if near_vertical_rest
+            && max_speed < self.config.settle_linear_speed
             && self.angular_vel.abs() < self.config.settle_angular_speed
         {
             self.settle_timer += elapsed_dt;
             if self.settle_timer >= self.config.settle_delay_secs {
                 self.prev_nodes.clone_from(&self.nodes);
+                self.render_nodes.clone_from(&self.nodes);
                 self.angular_vel = 0.0;
+                self.prev_angle = self.angle;
+                self.render_angle = self.angle;
                 self.settled = true;
             }
         } else {
